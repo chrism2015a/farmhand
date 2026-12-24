@@ -1,6 +1,9 @@
 """WooCommerce REST API v3 client."""
 
+import asyncio
 import ipaddress
+import time
+from collections import deque
 import re
 from email.utils import parsedate_to_datetime
 from datetime import timezone
@@ -11,6 +14,16 @@ import httpx
 from . import db, security
 
 TRACKING_NAMESPACES = ("wc-shipment-tracking/v3", "wc-ast/v3")
+
+
+# (when, seconds) of the last requests per shop, to show what we ask of it.
+CALLS: dict[int, deque] = {}
+
+
+def load(shop_id: int) -> dict:
+    recent = [s for t, s in CALLS.get(shop_id, ()) if t > time.time() - 3600]
+    return {"requests": len(recent), "average": round(sum(recent) / len(recent), 1) if recent else None,
+            "slowest": round(max(recent), 1) if recent else None}
 
 
 class WooError(Exception):
@@ -38,9 +51,14 @@ def clean_url(url: str) -> str:
 
 
 class Woo:
-    """A connection to one shop. Use as ``async with``."""
+    """A connection to one shop. Use as ``async with``.
 
-    def __init__(self, shop: dict, transport=None):
+    ``gentle`` is for background work: after each answer it waits as long as the
+    shop took to give it, so Farmhand never keeps a PHP worker busy more than
+    half the time, and a struggling shop gets longer breaks by itself."""
+
+    def __init__(self, shop: dict, transport=None, gentle: bool = False):
+        self.gentle, self._rest_until = gentle, 0.0
         self.shop = shop
         self.mode = shop.get("auth_mode") or "basic"
         self._keys = (security.decrypt(shop["ck"]), security.decrypt(shop["cs"]))
@@ -61,6 +79,9 @@ class Woo:
             auth = httpx.BasicAuth(*self._keys)
         else:
             params = {**params, "consumer_key": self._keys[0], "consumer_secret": self._keys[1]}
+        if self.gentle:
+            await asyncio.sleep(max(0.0, self._rest_until - time.monotonic()))
+        began = time.monotonic()
         try:
             return await self._http.request(method, url, params=params, json=body, auth=auth)
         except httpx.TimeoutException:
@@ -68,6 +89,11 @@ class Woo:
         except httpx.HTTPError as e:
             # Never str(e) alone: it can hold the URL, and the URL the keys.
             raise WooError(f"Couldn't reach the shop ({type(e).__name__}).") from None
+        finally:
+            took = time.monotonic() - began
+            self._rest_until = time.monotonic() + max(0.2, took)
+            if self.shop.get("id"):
+                CALLS.setdefault(self.shop["id"], deque(maxlen=2000)).append((time.time(), took))
 
     async def call(self, method: str, path: str, params: dict | None = None, body=None) -> httpx.Response:
         params = params or {}
@@ -108,11 +134,11 @@ class Woo:
         except ValueError:
             raise WooError("The shop answered with something that isn't JSON. Is a cache or login page in the way?") from None
 
-    async def pages(self, path: str, params: dict | None = None):
+    async def pages(self, path: str, params: dict | None = None, size: int = 50):
         """Every item of a listing, and the shop's own clock when it began."""
         out, page, clock = [], 1, None
         while True:
-            r = await self.call("GET", path, {**(params or {}), "per_page": 100, "page": page})
+            r = await self.call("GET", path, {**(params or {}), "per_page": size, "page": page})
             if clock is None:
                 try:
                     clock = parsedate_to_datetime(r.headers["date"]).astimezone(timezone.utc)
@@ -125,7 +151,7 @@ class Woo:
             if not isinstance(batch, list):
                 raise WooError("The shop's answer wasn't a list, as WooCommerce sends.")
             out += batch
-            if len(batch) < 100 or page >= int(r.headers.get("x-wp-totalpages") or 1):
+            if len(batch) < size or page >= int(r.headers.get("x-wp-totalpages") or 1):
                 return out, clock
             page += 1
 

@@ -20,7 +20,7 @@ Open `http://<address>:8095`, enter the setup code and choose a password. To upd
 2. **WooCommerce**: Settings, Advanced, REST API, new key with **Read/Write**.
 3. Enter both in Farmhand's Settings. Orders in *processing* come in straight away and wait in To do.
 
-Farmhand only makes outgoing connections, so nothing needs opening on the firewall. New orders arrive within about a minute.
+Farmhand only makes outgoing connections, so nothing needs opening on the firewall. New orders arrive within about two minutes; Settings has the interval, and shows how many requests each shop got and how fast it answered.
 
 ## First orders
 
@@ -44,7 +44,12 @@ Not included: split shipments, postage labels, Shopify and Etsy.
 
 ## Behind Nginx Proxy Manager, and in Bambuddy's sidebar
 
-Point a proxy host at port 8095 and use HTTPS. Then add that address in Bambuddy under Settings, Sidebar Links, and as "Address of Farmhand" in Farmhand's Settings. If Bambuddy itself is on HTTPS, Farmhand has to be too, and both should share a domain (`print.example.com`, `orders.example.com`) or sign-in inside the sidebar won't stick.
+Point a proxy host at port 8095 and use HTTPS. Then add that address in Bambuddy under Settings, Sidebar Links, and as "Address of Farmhand" in Farmhand's Settings.
+
+- **The sidebar page stays blank or is refused**: Farmhand only lets itself be shown by Bambuddy. If you open Bambuddy at another address than the one Farmhand connects to (a domain instead of an IP, say), add it under "Other addresses you open Bambuddy at".
+- **Bambuddy is on HTTPS**: Farmhand has to be too, or the browser blocks it.
+
+You sign in once in the sidebar, separately from Farmhand in its own tab.
 
 ## Backup
 

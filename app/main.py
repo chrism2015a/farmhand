@@ -5,6 +5,8 @@ import html
 import json
 import logging
 import os
+import secrets
+import time
 from contextlib import asynccontextmanager
 from pathlib import Path
 from urllib.parse import urlsplit
@@ -14,7 +16,7 @@ from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
-from . import db, engine, security, worker
+from . import db, engine, security, woo, worker
 from .bambuddy import Bambuddy, BambuddyError
 from .woo import Woo, WooError, clean_url
 
@@ -23,6 +25,11 @@ logging.getLogger("httpx").setLevel(logging.WARNING)  # would log URLs, and thos
 log = logging.getLogger("farmhand")
 STATIC = Path(__file__).parent / "static"
 COOKIE = "farmhand_session"
+# In Bambuddy's sidebar Farmhand is a framed page, and browsers drop a framed
+# page's cookies when the two addresses belong to different sites. The page then
+# keeps its session itself and sends it in this header.
+SESSION_HEADER = "x-farmhand-session"
+_packlists: dict[str, tuple[float, str]] = {}  # ticket -> (expiry, page)
 
 
 @asynccontextmanager
@@ -53,8 +60,8 @@ async def headers(request: Request, call_next):
         return JSONResponse({"detail": "Missing request header."}, 403)
     r: Response = await call_next(request)
     r.headers["Content-Security-Policy"] = (
-        "default-src 'self'; img-src 'self' data: http: https:; style-src 'self' 'unsafe-inline'; object-src 'none'; "
-        f"base-uri 'none'; form-action 'self'; frame-ancestors 'self' {_origin(db.get('bb_url'))}"
+        "default-src 'self'; img-src 'self' data: blob: http: https:; style-src 'self' 'unsafe-inline'; object-src 'none'; "
+        f"base-uri 'none'; form-action 'self'; frame-ancestors 'self' {_frame_ancestors()}"
     ).strip()
     r.headers["X-Content-Type-Options"] = "nosniff"
     r.headers["Referrer-Policy"] = "no-referrer"
@@ -71,8 +78,18 @@ async def upstream(_: Request, e: Exception):
     return JSONResponse({"detail": str(e)}, 502)
 
 
+def _session(request: Request) -> str | None:
+    header = request.headers.get(SESSION_HEADER)
+    return header if security.valid_session(header) else request.cookies.get(COOKIE)
+
+
+def _frame_ancestors() -> str:
+    """Pages allowed to show Farmhand: every address Bambuddy is opened at."""
+    return " ".join(dict.fromkeys(filter(None, map(_origin, [db.get("bb_url"), *(db.get("frame_urls") or [])]))))
+
+
 async def signed_in(request: Request) -> None:
-    if not security.valid_session(request.cookies.get(COOKIE)):
+    if not security.valid_session(_session(request)):
         raise HTTPException(401, "Sign in first.")
 
 
@@ -85,24 +102,29 @@ Auth = Depends(signed_in)
 class Login(BaseModel):
     password: str = Field(max_length=200)
     code: str = ""
+    framed: bool = False
 
 
 class NewPassword(BaseModel):
     current: str = Field(max_length=200)
     password: str = Field(min_length=10, max_length=200)
+    framed: bool = False
 
 
-def _start_session(request: Request, response: Response) -> dict:
+def _start_session(request: Request, response: Response, framed: bool = False) -> dict:
     https = "https" in (request.url.scheme, request.headers.get("x-forwarded-proto", "").split(",")[0].strip())
+    token = security.new_session()
+    if framed:
+        return {"ok": True, "session": token}
     response.set_cookie(
-        COOKIE, security.new_session(), max_age=security.SESSION_DAYS * 86400, httponly=True, samesite="lax", secure=https
+        COOKIE, token, max_age=security.SESSION_DAYS * 86400, httponly=True, samesite="lax", secure=https
     )
     return {"ok": True}
 
 
 @app.get("/api/me")
 async def me(request: Request):
-    return {"setup": not security.has_password(), "signed_in": security.valid_session(request.cookies.get(COOKIE))}
+    return {"setup": not security.has_password(), "signed_in": security.valid_session(_session(request))}
 
 
 @app.post("/api/login")
@@ -120,12 +142,12 @@ async def login(body: Login, request: Request, response: Response):
     elif not security.check_password(body.password):
         security.record_failure(ip)
         raise HTTPException(403, "Wrong password.")
-    return _start_session(request, response)
+    return _start_session(request, response, body.framed)
 
 
 @app.post("/api/logout")
 async def logout(request: Request, response: Response):
-    security.end_session(request.cookies.get(COOKIE))
+    security.end_session(_session(request))
     response.delete_cookie(COOKIE)
     return {"ok": True}
 
@@ -135,7 +157,7 @@ async def change_password(body: NewPassword, request: Request, response: Respons
     if not security.check_password(body.current):
         raise HTTPException(403, "The current password is wrong.")
     security.set_password(body.password)
-    return _start_session(request, response)
+    return _start_session(request, response, body.framed)
 
 
 # ---- orders ---------------------------------------------------------------
@@ -330,11 +352,34 @@ async def archive(body: Archive):
     return {"archived": n}
 
 
-@app.get("/packlist", dependencies=[Auth], response_class=HTMLResponse)
-async def packlist(ids: str):
+class PackList(BaseModel):
+    ids: list[int] = Field(max_length=200)
+
+
+@app.post("/api/packlist", dependencies=[Auth])
+async def make_packlist(body: PackList):
+    """The list opens in its own tab, which has no session when Farmhand is
+    framed, so it's fetched with a short-lived ticket."""
+    now = time.time()
+    for old in [k for k, v in _packlists.items() if v[0] < now]:
+        del _packlists[old]
+    ticket = secrets.token_urlsafe(24)
+    _packlists[ticket] = (now + 600, _packlist_page(body.ids))
+    return {"url": f"/packlist?ticket={ticket}"}
+
+
+@app.get("/packlist", response_class=HTMLResponse)
+async def packlist(ticket: str = ""):
+    expiry, page = _packlists.get(ticket, (0, ""))
+    if expiry < time.time():
+        return HTMLResponse("This pack list has expired. Open it again from Farmhand.", 410)
+    return page
+
+
+def _packlist_page(ids: list[int]) -> str:
     e = html.escape
     slips = []
-    for i in [int(x) for x in ids.split(",") if x.strip().isdigit()][:200]:
+    for i in ids:
         o = db.one("SELECT * FROM orders WHERE id=?", i)
         if not o:
             continue
@@ -604,15 +649,16 @@ async def bb_printers():
 
 # ---- settings ---------------------------------------------------------------
 
-PLAIN = ("auto_send", "manual_start", "handling_days", "public_url", "notify_todo", "notify_new", "notify_pack", "notify_down", "badge",
-         "biz_name", "biz_line", "carriers", "bb_url")
+PLAIN = ("auto_send", "manual_start", "handling_days", "poll_minutes", "public_url", "notify_todo", "notify_new", "notify_pack", "notify_down", "badge",
+         "biz_name", "biz_line", "carriers", "bb_url", "frame_urls")
 
 
 @app.get("/api/settings", dependencies=[Auth])
 async def settings():
     return {k: db.get(k) for k in PLAIN} | {
         "bb_key_set": bool(db.get("bb_key")),
-        "shops": db.rows("SELECT id,name,url,enabled,import_statuses,done_status,tracking_plugin,last_ok,last_error FROM shops ORDER BY id"),
+        "shops": [{**s, "load": woo.load(s["id"])} for s in db.rows(
+            "SELECT id,name,url,enabled,import_statuses,done_status,tracking_plugin,last_ok,last_error FROM shops ORDER BY id")],
     }
 
 
@@ -625,6 +671,7 @@ class SettingsBody(BaseModel):
     auto_send: bool | None = None
     manual_start: bool | None = None
     handling_days: int | None = Field(None, ge=0, le=60)
+    poll_minutes: int | None = Field(None, ge=1, le=60)
     public_url: str | None = Field(None, max_length=300, pattern=r"^($|https?://)")
     notify_todo: bool | None = None
     notify_new: bool | None = None
@@ -634,10 +681,15 @@ class SettingsBody(BaseModel):
     biz_name: str | None = Field(None, max_length=120)
     biz_line: str | None = Field(None, max_length=300)
     carriers: list[Carrier] | None = None
+    frame_urls: list[str] | None = Field(None, max_length=10)
 
 
 @app.put("/api/settings", dependencies=[Auth])
 async def save_settings(body: SettingsBody):
+    if body.frame_urls is not None:
+        body.frame_urls = [_origin(u.strip()) for u in body.frame_urls if u.strip()]
+        if not all(body.frame_urls):
+            raise HTTPException(400, "Bambuddy's addresses must start with http:// or https://")
     for k, v in body.model_dump(exclude_none=True).items():
         db.put(k, v.strip() if isinstance(v, str) else v)
     if body.auto_send:
@@ -757,8 +809,15 @@ def _background(coro) -> None:
 
 
 @app.post("/api/sync", dependencies=[Auth])
-async def sync_now():
-    await asyncio.gather(*(worker.sync_shop(s["id"], products=True) for s in db.rows("SELECT id FROM shops WHERE enabled=1")))
+async def sync_now(full: bool = False):
+    async def every_shop():
+        for s in db.rows("SELECT id FROM shops WHERE enabled=1"):
+            await worker.sync_shop(s["id"], sweep=True, full=full)
+
+    if full:  # can take minutes in a big shop
+        _background(every_shop())
+        return {"ok": True}
+    await every_shop()
     worker.kick()
     return {"ok": True}
 

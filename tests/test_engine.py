@@ -309,7 +309,7 @@ def _ship(monkeypatch, fail_put_once=True, status="processing", plugin=None):
         return httpx.Response(200, json={"id": 1, "number": "1", "status": status, "line_items": []})
 
     init = Woo.__init__
-    monkeypatch.setattr(Woo, "__init__", lambda self, s, transport=None: init(self, s, httpx.MockTransport(shop)))
+    monkeypatch.setattr(Woo, "__init__", lambda self, s, transport=None, gentle=False: init(self, s, httpx.MockTransport(shop)))
     engine.move_stock(1, 1, "t")
     a = take(woo_order(1))
     db.run("UPDATE shops SET tracking_plugin=?", plugin)
@@ -337,3 +337,77 @@ def test_order_cancelled_moments_ago_is_not_shipped(monkeypatch):
     with pytest.raises(WooError):
         asyncio.run(worker.ship(a, "Evri", "T1", True))
     assert state(a) == "cancelled" and all(c[0] == "GET" for c in calls)
+
+
+class FakeShop:
+    """45 products, every third with two variations; can stop answering."""
+
+    def __init__(self):
+        self.calls, self.fail_after = [], None
+
+    def __call__(self, req):
+        path, q = req.url.path.split("/wc/v3/")[1], req.url.params
+        self.calls.append(path + ("?page=" + q["page"] if "page" in q else ""))
+        if self.fail_after is not None and len(self.calls) > self.fail_after:
+            raise httpx.ReadTimeout("overloaded")
+        if path == "products":
+            if "modified_after" in q:
+                return httpx.Response(200, json=[])
+            ids = range(1, 46)[(int(q["page"]) - 1) * 20:int(q["page"]) * 20]
+            return httpx.Response(200, json=[{"id": i, "name": f"P{i}", "date_modified_gmt": "2026-01-01", **(
+                {"type": "variable", "variations": [i * 100, i * 100 + 1]} if i % 3 == 0 else {"type": "simple"})} for i in ids])
+        if path.endswith("/variations"):
+            i = int(path.split("/")[1])
+            return httpx.Response(200, json=[{"id": i * 100}, {"id": i * 100 + 1}])
+        return httpx.Response(200, json=[])
+
+
+@pytest.fixture
+def shop(monkeypatch):
+    fake, init = FakeShop(), Woo.__init__
+
+    def patched(self, s, transport=None, gentle=False):
+        init(self, s, httpx.MockTransport(fake))
+
+    monkeypatch.setattr(Woo, "__init__", patched)
+    worker._failures.clear()
+    worker._products_checked.clear()
+    worker._shop_locks.clear()
+    db.run("DELETE FROM product_parts")
+    db.run("DELETE FROM products")
+    return fake
+
+
+def test_interrupted_product_sync_goes_on_where_it_stopped(shop):
+    shop.fail_after = 12
+    asyncio.run(worker.sync_shop(1))
+    assert "Trying again" in db.val("SELECT last_error FROM shops")
+    shop.calls, shop.fail_after = [], None
+    asyncio.run(worker.sync_shop(1))
+    assert "products?page=1" not in shop.calls or len([c for c in shop.calls if "variations" in c]) < 15
+    assert db.val("SELECT COUNT(*) FROM products WHERE removed=0") == 30 + 15 * 2
+    assert db.val("SELECT last_error FROM shops") is None
+
+
+def test_quiet_shop_gets_one_request_per_check(shop):
+    asyncio.run(worker.sync_shop(1))
+    shop.calls = []
+    for _ in range(5):
+        asyncio.run(worker.sync_shop(1))
+    assert len(shop.calls) == 5
+
+
+def test_daily_product_run_skips_unchanged_variations(shop):
+    asyncio.run(worker.sync_shop(1))
+    shop.calls = []
+    asyncio.run(worker.sync_shop(1, full=True))
+    assert not [c for c in shop.calls if "variations" in c] and db.val("SELECT COUNT(*) FROM products WHERE removed=1") == 0
+
+
+def test_struggling_shop_is_asked_less_and_less(shop):
+    shop.fail_after = 0
+    waits = []
+    for _ in range(6):
+        asyncio.run(worker.sync_shop(1))
+        waits.append(worker.wait_minutes(1))
+    assert waits == [4, 8, 16, 30, 30, 30] and len(shop.calls) == 6

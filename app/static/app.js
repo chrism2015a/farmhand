@@ -14,10 +14,23 @@ const stamp = s => new Date(s).toLocaleString("en-GB", { day: "numeric", month: 
 const hours = s => !s ? "" : s < 3600 ? `${Math.round(s / 60)} min` : `${Math.floor(s / 3600)} h ${Math.round(s % 3600 / 60)} min`;
 const money = o => { try { return new Intl.NumberFormat("en-GB", { style: "currency", currency: o.currency }).format(o.total); } catch { return `${o.total} ${o.currency || ""}`; } };
 
+/** Inside Bambuddy's sidebar the browser may drop our cookie, so there the session is kept here. */
+const framed = window.self !== window.top;
+let session = ""; if (framed) try { session = localStorage.getItem("session") || ""; } catch { }
+function keepSession(s) { session = s || ""; try { session ? localStorage.setItem("session", session) : localStorage.removeItem("session"); } catch { } }
+const auth = () => ({ "X-Farmhand": "1", ...(session ? { "X-Farmhand-Session": session } : {}) });
+/** Pictures behind the sign-in: an <img> can't send the session along. */
+async function loadPictures(el) {
+  for (const img of $$("img[data-src]", el)) {
+    const r = await fetch(img.dataset.src, { headers: auth() }).catch(() => null);
+    if (r?.ok) { const url = URL.createObjectURL(await r.blob()); img.onload = () => URL.revokeObjectURL(url); img.src = url; }
+  }
+}
+
 async function api(path, method = "GET", body) {
   let r;
   try {
-    r = await fetch(path, { method, headers: { "X-Farmhand": "1", ...(body ? { "Content-Type": "application/json" } : {}) }, body: body && JSON.stringify(body) });
+    r = await fetch(path, { method, headers: { ...auth(), ...(body ? { "Content-Type": "application/json" } : {}) }, body: body && JSON.stringify(body) });
   } catch { throw new Error("Farmhand isn't answering. Is it running?"); }
   const data = await r.json().catch(() => ({}));
   if (r.status === 401 && path !== "/api/login") { boot(); throw new Error("Sign in again."); }
@@ -77,7 +90,7 @@ function login(me) {
   const f = $("form");
   f.addEventListener("submit", async e => {
     e.preventDefault();
-    try { await api("/api/login", "POST", Object.fromEntries(new FormData(f))); if (me.setup) location.hash = "settings"; boot(); }
+    try { keepSession((await api("/api/login", "POST", { ...Object.fromEntries(new FormData(f)), framed })).session); if (me.setup) location.hash = "settings"; boot(); }
     catch (x) { $(".err", f).textContent = x.message; }
   });
 }
@@ -238,7 +251,7 @@ const VIEWS = {
   },
   async products() {
     const d = await api(`/api/products?${new URLSearchParams({ q: listState.q, show: listState.show })}`);
-    return { body: h`${head("Products", "What to print when each product sells. Come here once per product, or do it from an order in To do.", h`<button class="btn" data-sync>Refresh from shops</button>`)}
+    return { body: h`${head("Products", "What to print when each product sells. Come here once per product, or do it from an order in To do.", h`<button class="btn" data-sync="full">Refresh from shops</button>`)}
       <div class="row" style="margin-bottom:14px"><input class="search" type="search" data-search placeholder="Name, variation or SKU" aria-label="Search" value="${listState.q}">
       <select data-set="show" aria-label="Show" style="width:auto">${[["all", "All products"], ["unset", `Without a setup (${S.unset})`], ["removed", "Removed from the shop"]].map(([v, t]) => h`<option value="${v}" ${v === listState.show ? "selected" : ""}>${t}</option>`)}</select></div>
       ${d.products.length ? h`<div class="tablewrap"><table><tr><th>Product</th><th>Shop</th><th>Prints</th><th></th></tr>${d.products.map(p => h`<tr><td><div class="item">${p.image ? h`<img class="pic" src="${safeUrl(p.image)}" alt="" loading="lazy">` : ""}<div>${p.name}${p.variant ? h`, <b>${p.variant}</b>` : ""}<br><small>${p.sku}</small></div></div></td>
@@ -262,11 +275,12 @@ const VIEWS = {
       <label class="f">API key<input name="key" type="password" autocomplete="off" placeholder="${s.bb_key_set ? "Saved. Leave empty to keep it." : "bb_…"}"><small>In Bambuddy: Settings, API Keys. It needs Read status and Queue, plus Send notifications if you want messages.</small></label>
       <p class="err">${S.bambuddy.error}</p><div class="row"><button class="btn main" type="submit">Save and test</button></div></form>
     <section class="panel"><h2>WooCommerce shops</h2>
-      ${s.shops.map(x => h`<div class="row" style="justify-content:space-between"><div><b>${x.name}</b> ${x.enabled ? "" : h`<span class="tag">Off</span>`}<br><small>${x.url}${x.last_ok ? ` · last contact ${stamp(x.last_ok)}` : ""}</small>${x.last_error ? h`<p class="err">${x.last_error}</p>` : ""}</div><button class="btn" data-shop="${x.id}">Edit</button></div>`)}
+      ${s.shops.map(x => h`<div class="row" style="justify-content:space-between"><div><b>${x.name}</b> ${x.enabled ? "" : h`<span class="tag">Off</span>`}<br><small>${x.url}${x.last_ok ? ` · last contact ${stamp(x.last_ok)}` : ""}</small>${x.load.requests ? h`<br><small>Last hour: ${n(x.load.requests, "request")}, answered in ${x.load.average} s on average, ${x.load.slowest} s at most</small>` : ""}${x.last_error ? h`<p class="err">${x.last_error}</p>` : ""}</div><button class="btn" data-shop="${x.id}">Edit</button></div>`)}
       <div class="row"><button class="btn ${s.shops.length ? "" : "main"}" data-shop="new">Add shop</button></div></section>
     <form class="panel" id="f-gen"><h2>Orders</h2>
       <label class="check"><input type="checkbox" name="auto_send" ${s.auto_send ? "checked" : ""}><span>Send paid orders automatically<small>Off: each order waits in To do until you press Send. Leave it off until your products are set up and a few orders went through.</small></span></label>
       <label class="check"><input type="checkbox" name="manual_start" ${s.manual_start ? "checked" : ""}><span>Start each print by hand in Bambuddy<small>Off: Bambuddy starts prints as soon as a printer is free.</small></span></label>
+      <label class="f">Minutes between checks for new orders<input name="poll_minutes" type="number" min="1" max="60" value="${s.poll_minutes}" style="max-width:110px"><small>Higher is easier on the shop. After an error Farmhand waits longer by itself.</small></label>
       <label class="f">Working days to ship<input name="handling_days" type="number" min="0" max="60" value="${s.handling_days}" style="max-width:110px"><small>Sets the ship-by date of new orders. 0 for none.</small></label>
       <h2>Messages</h2>
       <label class="check"><input type="checkbox" name="notify_todo" ${s.notify_todo ? "checked" : ""}><span>An order needs a decision</span></label>
@@ -275,6 +289,7 @@ const VIEWS = {
       <label class="check"><input type="checkbox" name="notify_down" ${s.notify_down ? "checked" : ""}><span>A shop can't be reached for 15 minutes</span></label>
       <label class="check"><input type="checkbox" name="badge" ${s.badge ? "checked" : ""}><span>Show the To do count on Bambuddy's sidebar link</span></label>
       <label class="f">Address of Farmhand<input name="public_url" value="${s.public_url}" placeholder="${location.origin}"><small>Used in messages and for the sidebar count. It must match the link you add in Bambuddy.</small></label>
+      <label class="f">Other addresses you open Bambuddy at<input name="frame_urls" value="${s.frame_urls.join(", ")}" placeholder="https://print.example.com"><small>Needed for the sidebar if you open Bambuddy at another address than the one at the top of this page. Separate several with commas.</small></label>
       <div class="row"><button class="btn" type="button" data-notifytest>Send a test message</button></div>
       <h2>Pack list</h2><div class="two"><label class="f">Business name<input name="biz_name" value="${s.biz_name}"></label><label class="f">Second line<input name="biz_line" value="${s.biz_line}" placeholder="Website, contact"></label></div>
       <h2>Carriers</h2><label class="f">One per line: name, then the tracking address with {n} for the number<textarea name="carriers" rows="8" spellcheck="false">${s.carriers.map(c => `${c.name} | ${c.url}`).join("\n")}</textarea></label>
@@ -284,9 +299,9 @@ const VIEWS = {
     ready(el) {
       el.shops = s.shops;
       onSubmit($("#f-bb"), f => api("/api/bambuddy", "PUT", Object.fromEntries(f)), r => `Connected: ${n(r.printers, "printer")}, ${n(r.files, "sliced file")}.`);
-      onSubmit($("#f-pw"), f => api("/api/password", "POST", Object.fromEntries(f)), "Password changed.");
+      onSubmit($("#f-pw"), async f => keepSession((await api("/api/password", "POST", { ...Object.fromEntries(f), framed })).session), "Password changed.");
       onSubmit($("#f-gen"), f => {
-        const body = { handling_days: Number(f.get("handling_days")), public_url: f.get("public_url").trim(), biz_name: f.get("biz_name"), biz_line: f.get("biz_line") };
+        const body = { poll_minutes: Number(f.get("poll_minutes")), handling_days: Number(f.get("handling_days")), public_url: f.get("public_url").trim(), biz_name: f.get("biz_name"), biz_line: f.get("biz_line"), frame_urls: f.get("frame_urls").split(",") };
         for (const k of ["auto_send", "manual_start", "notify_todo", "notify_new", "notify_pack", "notify_down", "badge"]) body[k] = f.has(k);
         body.carriers = f.get("carriers").split("\n").filter(l => l.trim()).map(l => { const i = l.indexOf("|"); return i < 0 ? { name: l.trim(), url: "" } : { name: l.slice(0, i).trim(), url: l.slice(i + 1).trim() }; });
         return api("/api/settings", "PUT", body);
@@ -389,14 +404,14 @@ async function partDialog(part, hint, back) {
       <label class="f">Name<input name="name" required maxlength="120" value="${v.name}"></label>
       <div class="stack" style="gap:6px"><label class="f">Sliced file in Bambuddy${files.length > 12 ? h`<input type="search" data-filter placeholder="Filter ${files.length} files" value="${filter}">` : ""}<select name="file"><option value="">Choose a file</option>${shown.map(f => h`<option value="${f.id}" ${f.id === v.file_id ? "selected" : ""}>${f.filename}</option>`)}</select></label>
         ${suggested && v.file_id === suggested ? h`<small>Suggested because its name matches the SKU.</small>` : ""}${files.length ? "" : h`<small>Bambuddy's library has no sliced files (.gcode.3mf) yet. Upload one there first.</small>`}</div>
-      ${plateList.length > 1 || plate?.has_thumbnail ? h`<div class="thumbs">${plateList.map(x => h`<button type="button" class="thumb" data-plate="${x.index}" aria-pressed="${x.index === v.plate_id}">${x.has_thumbnail ? h`<img src="/api/bambuddy/files/${v.file_id}/thumb/${x.index}" alt="">` : ""}${x.name || "Plate"} <small>(${x.index})</small></button>`)}</div>` : ""}
+      ${plateList.length > 1 || plate?.has_thumbnail ? h`<div class="thumbs">${plateList.map(x => h`<button type="button" class="thumb" data-plate="${x.index}" aria-pressed="${x.index === v.plate_id}">${x.has_thumbnail ? h`<img data-src="/api/bambuddy/files/${v.file_id}/thumb/${x.index}" alt="">` : ""}${x.name || "Plate"} <small>(${x.index})</small></button>`)}</div>` : ""}
       ${plate ? h`<small>${[hours(plate.print_time_seconds), plate.filament_used_grams && `${plate.filament_used_grams} g`, plate.object_count && `${n(plate.object_count, "object")} on the plate`].filter(Boolean).join(" · ")}</small>` : ""}
       <div class="two"><label class="f">Good pieces per plate<input name="per_plate" type="number" min="1" max="999" required value="${v.per_plate}"></label>
       <label class="f">Print on<select name="target">${v.target_model || v.printer_id ? "" : h`<option value="">Choose a printer</option>`}${[...new Set([...models, v.target_model].filter(Boolean))].map(m => h`<option value="m:${m}" ${v.target_model === m ? "selected" : ""}>Any ${m}</option>`)}${printers.map(x => h`<option value="p:${x.id}" ${v.printer_id === x.id ? "selected" : ""}>${x.name}</option>`)}</select></label></div>
       ${plate?.filaments?.length ? h`<div class="stack" style="gap:8px"><div><b>Colours</b><br><small>Tick a filament to print it in another colour than the file has. The print then waits until exactly that colour is loaded.</small></div>${plate.filaments.map(c => { const o = v.colors.find(x => x.slot_id === c.slot_id); return h`<div class="row" data-slot="${c.slot_id}" data-type="${c.type}"><label class="check"><input type="checkbox" ${o ? "checked" : ""}>Filament ${c.slot_id}, ${c.type}</label><input type="color" aria-label="Colour for filament ${c.slot_id}" value="${(o?.color || c.color || "#ffffff").slice(0, 7)}"></div>`; })}</div>` : ""}
       <label class="f">Mark as low below<input name="keep_min" type="number" min="0" max="9999" value="${v.keep_min}" style="max-width:110px"><small>Free pieces, including those printing. 0 for never.</small></label>
       <p class="err"></p><footer>${part && !part.used_by ? h`<button class="btn" type="button" data-archivepart="${part.id}" data-to="1">Archive</button>` : ""}<button class="btn" type="button" data-cancel>Cancel</button><button class="btn main" type="submit">Save part</button></footer></form>`);
-    const f = $("form", dlg);
+    const f = $("form", dlg); loadPictures(f);
     f.elements.file.addEventListener("change", async e => { keep(); v.file_id = Number(e.target.value) || null; v.plate_id = null; v.colors = []; v.target_model = v.printer_id = null; await loadPlates(); if (plateList.length === 1 && plateList[0].object_count > 1) v.per_plate = plateList[0].object_count; draw(); });
     $("[data-filter]", f)?.addEventListener("change", e => { keep(); filter = e.target.value; draw(); });
     f.addEventListener("click", e => { const b = e.target.closest("button"); if (b?.dataset.plate) { keep(); v.plate_id = Number(b.dataset.plate); v.colors = []; draw(); } if (b && "cancel" in b.dataset) back ? back() : dlg.close(); });
@@ -461,7 +476,7 @@ document.addEventListener("click", async e => {
     else if (d.pickedup) await act(b, () => api(`/api/orders/${d.pickedup}/ship`, "POST", { notify: false }), "Marked as picked up.");
     else if (d.count) await act(b, () => api(`/api/batches/${d.count}/count`, "POST", { checked: Number(d.of), good: Number($(`#good${d.count}`).value) }), "Counted in.");
     else if ("shipticked" in d) shipDialog($$("[data-tick]:checked").map(x => Number(x.value)));
-    else if ("packlist" in d) { const ids = $$("[data-tick]:checked").map(x => x.value); open(`/packlist?ids=${(ids.length ? ids : inPack().map(o => o.id)).join()}`, "_blank", "noopener"); }
+    else if ("packlist" in d) { const ids = $$("[data-tick]:checked").map(x => x.value); const r = await api("/api/packlist", "POST", { ids: ids.length ? ids.map(Number) : inPack().map(o => o.id) }); open(r.url, "_blank", "noopener"); }
     else if (d.do) { if (await act(b, () => api(`/api/orders/${order}/${d.do}`, "POST"), { send: "Sent to production.", "mark-printed": "Marked as printed.", "print-missing": r => `${n(r.plates, "plate")} queued.`, "apply-change": "Taken over." }[d.do])) inDialog(); }
     else if (d.sendall) await act(b, async () => { for (const id of d.sendall.split(",")) await api(`/api/orders/${id}/send`, "POST"); }, "Sent to production.");
     else if ("left" in d) { if (await act(b, () => api(`/api/orders/${order}/leftover`, "POST", { keep: !!d.left }))) inDialog(); }
@@ -475,10 +490,10 @@ document.addEventListener("click", async e => {
     else if (d.restock) restockDialog(main.parts.find(p => p.id == d.restock));
     else if (d.archivepart) { if (await act(b, () => api(`/api/parts/${d.archivepart}/archive`, "POST", { archived: !!d.to }))) inDialog(); }
     else if (d.shop) shopDialog(d.shop === "new" ? null : main.shops.find(s => s.id == d.shop));
-    else if ("sync" in d) await act(b, () => api("/api/sync", "POST"), "Shops checked.");
+    else if ("sync" in d) await act(b, () => api(`/api/sync${d.sync ? "?full=1" : ""}`, "POST"), d.sync ? "Reading all products. This can take a few minutes." : "Shops checked.");
     else if ("notifytest" in d) await act(b, () => api("/api/notify-test", "POST"), r => r.channels ? `Sent to ${n(r.channels, "channel")}.` : "Bambuddy has no channel with “Messages from connected apps” switched on.");
     else if ("archive" in d) confirmDialog("Archive old orders?", "Orders closed more than 90 days ago move to the archive. You can still search them there.", "Archive", () => api("/api/archive", "POST", { days: 90 }), r => `${n(r.archived, "order")} archived.`);
-    else if ("logout" in d) { await api("/api/logout", "POST"); boot(); }
+    else if ("logout" in d) { await api("/api/logout", "POST"); keepSession(""); boot(); }
   } catch (x) { toast(x.message); }
 });
 boot();

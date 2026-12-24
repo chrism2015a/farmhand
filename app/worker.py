@@ -4,6 +4,7 @@ import asyncio
 import json
 import logging
 import secrets
+import time
 from datetime import datetime, timedelta, timezone
 
 from . import db, engine
@@ -18,6 +19,8 @@ _bb_lock = asyncio.Lock()
 _ship_lock = asyncio.Lock()
 _shop_locks: dict[int, asyncio.Lock] = {}
 _kick = asyncio.Event()
+_failures: dict[int, int] = {}  # failed syncs in a row, per shop
+_products_checked: dict[int, float] = {}
 
 
 def kick() -> None:
@@ -62,33 +65,59 @@ def save_product(shop_id: int, p: dict, parent: dict | None = None) -> int:
     return db.val("SELECT id FROM products WHERE shop_id=? AND woo_pid=? AND woo_vid=?", shop_id, pid, vid)
 
 
-async def _take_product(woo: Woo, shop_id: int, p: dict) -> set[int]:
+PRODUCT_FIELDS = "id,name,type,sku,virtual,images,attributes,variations,date_modified_gmt"
+VARIATION_FIELDS = "id,sku,virtual,image,attributes"
+ORDER_FIELDS = ("id,number,status,date_paid_gmt,date_created_gmt,total,currency,customer_note,billing,shipping,"
+                "shipping_lines,line_items,refunds")
+_absent: dict[tuple[int, int, int], float] = {}  # items of orders the shop no longer has
+
+
+async def _take_product(woo: Woo, shop_id: int, p: dict, run: str | None = None) -> None:
     if p.get("type") in ("grouped", "external"):
-        return set()
+        return
+    stamp = p.get("date_modified_gmt")
     if p.get("type") in ("variable", "variable-subscription"):
-        variations, _ = await woo.pages(f"wc/v3/products/{p['id']}/variations")
-        with db.tx():
-            return {save_product(shop_id, v, p) for v in variations}
-    return {save_product(shop_id, p)}
+        have = {r["woo_vid"] for r in db.rows(
+            "SELECT woo_vid FROM products WHERE shop_id=? AND woo_pid=? AND removed=0 AND stamp=?", shop_id, p["id"], stamp)}
+        # One request per product is what makes a sync heavy. Skip the unchanged.
+        if not stamp or not p.get("variations") or set(p["variations"]) != have:
+            variations, _ = await woo.pages(f"wc/v3/products/{p['id']}/variations", {"_fields": VARIATION_FIELDS})
+            with db.tx():
+                db.run("UPDATE products SET stamp=NULL WHERE shop_id=? AND woo_pid=?", shop_id, p["id"])
+                for v in variations:
+                    db.run("UPDATE products SET stamp=? WHERE id=?", stamp, save_product(shop_id, v, p))
+        db.run("UPDATE products SET seen_run=? WHERE shop_id=? AND woo_pid=? AND stamp IS ?", run, shop_id, p["id"], stamp)
+        return
+    db.run("UPDATE products SET stamp=?, seen_run=? WHERE id=?", stamp, run, save_product(shop_id, p))
 
 
-async def sync_products(shop: dict, full: bool = False) -> None:
-    async with Woo(shop) as woo:
-        full = full or not shop["product_cursor"]
-        params = {"status": "any", "orderby": "id", "order": "asc"}
-        if not full:
-            params |= {"modified_after": shop["product_cursor"], "dates_are_gmt": "true"}
-        products, clock = await woo.pages("wc/v3/products", params)
-        seen: set[int] = set()
-        for p in products:
-            seen |= await _take_product(woo, shop["id"], p)
+async def sync_products(shop_id: int, full: bool = False) -> None:
+    """A full run works page by page and remembers where it was, so a shop that
+    stops answering halfway isn't asked for everything again."""
+    shop = db.one("SELECT * FROM shops WHERE id=?", shop_id)
+    base = {"status": "any", "orderby": "id", "order": "asc", "_fields": PRODUCT_FIELDS}
+    async with Woo(shop, gentle=True) as woo:
+        run = json.loads(shop["product_run"]) if shop["product_run"] else None
+        if run is None and (full or not shop["product_cursor"]):
+            run = {"id": secrets.token_hex(4), "page": 1, "from": _cursor(None)}
+        if run is None:
+            changed, clock = await woo.pages(
+                "wc/v3/products", {**base, "modified_after": shop["product_cursor"], "dates_are_gmt": "true"}, size=20)
+            for p in changed:
+                await _take_product(woo, shop_id, p)
+            db.run("UPDATE shops SET product_cursor=? WHERE id=?", _cursor(clock), shop_id)
+            return
+        while True:
+            db.run("UPDATE shops SET product_run=? WHERE id=?", json.dumps(run), shop_id)
+            page = await woo.json("GET", "wc/v3/products", {**base, "per_page": 20, "page": run["page"]})
+            for p in page:
+                await _take_product(woo, shop_id, p, run["id"])
+            if len(page) < 20:
+                break
+            run["page"] += 1
         with db.tx():
-            if full:
-                for r in db.rows("SELECT id FROM products WHERE shop_id=? AND removed=0", shop["id"]):
-                    if r["id"] not in seen:
-                        db.run("UPDATE products SET removed=1 WHERE id=?", r["id"])
-                db.run("UPDATE shops SET products_at=? WHERE id=?", db.now(), shop["id"])
-            db.run("UPDATE shops SET product_cursor=? WHERE id=?", _cursor(clock), shop["id"])
+            db.run("UPDATE products SET removed=1 WHERE shop_id=? AND removed=0 AND seen_run IS NOT ?", shop_id, run["id"])
+            db.run("UPDATE shops SET products_at=?, product_cursor=?, product_run=NULL WHERE id=?", db.now(), run["from"], shop_id)
 
 
 def _cursor(clock: datetime | None) -> str:
@@ -103,11 +132,16 @@ async def _take_order(woo: Woo, shop: dict, o: dict) -> None:
         return
     for li in o.get("line_items") or []:
         pid, vid = li.get("product_id") or 0, li.get("variation_id") or 0
-        if pid and not db.val("SELECT 1 FROM products WHERE shop_id=? AND woo_pid=? AND woo_vid=?", shop["id"], pid, vid):
+        key = (shop["id"], pid, vid)
+        if pid and _absent.get(key, 0) < time.time() and not db.val(
+            "SELECT 1 FROM products WHERE shop_id=? AND woo_pid=? AND woo_vid=?", *key
+        ):
+            _absent[key] = time.time() + 6 * 3600
             try:
-                await _take_product(woo, shop["id"], await woo.json("GET", f"wc/v3/products/{pid}"))
+                await _take_product(woo, shop["id"], await woo.json("GET", f"wc/v3/products/{pid}", {"_fields": PRODUCT_FIELDS}))
             except WooError as e:
                 if e.status != 404:  # deleted in the shop: the order still comes in
+                    _absent.pop(key, None)
                     raise
     refunded = await woo.refunded(o["id"]) if o.get("refunds") else {}
     new_id = engine.upsert(shop, o, refunded)
@@ -115,22 +149,27 @@ async def _take_order(woo: Woo, shop: dict, o: dict) -> None:
         await notify("New order", f"#{o.get('number')} from {shop['name']}")
 
 
-async def sync_shop(shop_id: int, products: bool = False) -> None:
+def wait_minutes(shop_id: int) -> int:
+    """Doubles with each failure, up to half an hour, so a shop that is down or
+    overloaded gets room to recover."""
+    return min(30, int(db.get("poll_minutes")) * 2 ** min(_failures.get(shop_id, 0), 6)) if _failures.get(shop_id) else int(db.get("poll_minutes"))
+
+
+async def sync_shop(shop_id: int, sweep: bool = False, full: bool = False) -> None:
+    """Orders first, then products: those can wait, orders can't."""
     lock = _shop_locks.setdefault(shop_id, asyncio.Lock())
     async with lock:
         shop = db.one("SELECT * FROM shops WHERE id=?", shop_id)
         if not shop or not shop["enabled"]:
             return
         try:
-            stale = not shop["products_at"] or _age(shop["products_at"]) > timedelta(hours=24)
-            await sync_products(shop, full=products or stale)
-            async with Woo(shop) as woo:
-                sweep = products or not shop["cursor"] or not shop["swept_at"] or _age(shop["swept_at"]) > timedelta(hours=1)
+            async with Woo(shop, gentle=True) as woo:
+                sweep = sweep or not shop["cursor"] or not shop["swept_at"] or _age(shop["swept_at"]) > timedelta(hours=1)
                 clock = None
                 if shop["cursor"]:
                     changed, clock = await woo.pages(
                         "wc/v3/orders",
-                        {"modified_after": shop["cursor"], "dates_are_gmt": "true", "orderby": "id", "order": "asc"},
+                        {"modified_after": shop["cursor"], "dates_are_gmt": "true", "orderby": "id", "order": "asc", "_fields": ORDER_FIELDS},
                     )
                     for o in changed:
                         await _take_order(woo, shop, o)
@@ -138,18 +177,24 @@ async def sync_shop(shop_id: int, products: bool = False) -> None:
                     # Catches whatever a missed poll or a changed clock left out.
                     paid, sweep_clock = await woo.pages(
                         "wc/v3/orders",
-                        {"status": ",".join(json.loads(shop["import_statuses"])), "orderby": "id", "order": "asc"},
+                        {"status": ",".join(json.loads(shop["import_statuses"])), "orderby": "id", "order": "asc", "_fields": ORDER_FIELDS},
                     )
                     clock = clock or sweep_clock
                     for o in paid:
                         await _take_order(woo, shop, o)
                     listed = {o["id"] for o in paid}
-                    for mine in db.rows("SELECT woo_id FROM orders WHERE shop_id=? AND state IN ('todo','production','pack')", shop_id):
-                        if mine["woo_id"] in listed:
-                            continue
+                    rest = [r["woo_id"] for r in db.rows(
+                        "SELECT woo_id FROM orders WHERE shop_id=? AND state IN ('todo','production','pack')", shop_id) if r["woo_id"] not in listed]
+                    for i in range(0, len(rest), 50):
+                        found, _ = await woo.pages("wc/v3/orders", {
+                            "include": ",".join(map(str, rest[i:i + 50])), "status": "any", "_fields": ORDER_FIELDS})
+                        for o in found:
+                            listed.add(o["id"])
+                            await _take_order(woo, shop, o)
+                    for mine in ({"woo_id": w} for w in rest if w not in listed):
                         # Trashed orders vanish from listings without a trace.
                         try:
-                            o = await woo.json("GET", f"wc/v3/orders/{mine['woo_id']}")
+                            o = await woo.json("GET", f"wc/v3/orders/{mine['woo_id']}", {"_fields": ORDER_FIELDS})
                         except WooError as e:
                             if e.status != 404:
                                 raise
@@ -157,13 +202,20 @@ async def sync_shop(shop_id: int, products: bool = False) -> None:
                         await _take_order(woo, shop, o)
                     db.run("UPDATE shops SET swept_at=? WHERE id=?", db.now(), shop_id)
                 db.run("UPDATE shops SET cursor=? WHERE id=?", _cursor(clock), shop_id)
+            stale = not shop["products_at"] or _age(shop["products_at"]) > timedelta(hours=24)
+            if full or stale or time.time() - _products_checked.get(shop_id, 0) > 1800:
+                await sync_products(shop_id, full=full or stale)
+                _products_checked[shop_id] = time.time()
+            _failures.pop(shop_id, None)
             db.run("UPDATE shops SET last_ok=?, last_error=NULL, alerted=0 WHERE id=?", db.now(), shop_id)
         except WooError as e:
-            db.run("UPDATE shops SET last_error=? WHERE id=?", str(e), shop_id)
+            _failures[shop_id] = _failures.get(shop_id, 0) + 1
+            db.run("UPDATE shops SET last_error=? WHERE id=?", f"{e} Trying again in {wait_minutes(shop_id)} min.", shop_id)
             if not shop["alerted"] and shop["last_ok"] and _age(shop["last_ok"]) > timedelta(minutes=15) and db.get("notify_down"):
                 db.run("UPDATE shops SET alerted=1 WHERE id=?", shop_id)
                 await notify("Shop unreachable", f"{shop['name']}: {e}")
         except Exception:
+            _failures[shop_id] = _failures.get(shop_id, 0) + 1
             log.exception("sync of shop %s failed", shop_id)
             db.run("UPDATE shops SET last_error=? WHERE id=?", "Unexpected error. See the Farmhand log.", shop_id)
 
@@ -346,10 +398,15 @@ async def report() -> None:
 
 
 async def shops_loop() -> None:
+    due: dict[int, float] = {}
     while True:
-        await asyncio.gather(*(sync_shop(s["id"]) for s in db.rows("SELECT id FROM shops WHERE enabled=1")))
-        kick()
-        await asyncio.sleep(60)
+        # One after the other: several shops often share one server.
+        for s in db.rows("SELECT id FROM shops WHERE enabled=1"):
+            if due.get(s["id"], 0) <= time.time():
+                await sync_shop(s["id"])
+                due[s["id"]] = time.time() + 60 * wait_minutes(s["id"])
+                kick()
+        await asyncio.sleep(5)
 
 
 async def bambuddy_loop() -> None:
