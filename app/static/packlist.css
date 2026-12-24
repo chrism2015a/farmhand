@@ -1,0 +1,9 @@
+@font-face{font-family:Barlow;src:url(fonts/barlow-latin-400-normal.woff2);font-weight:400}
+@font-face{font-family:Barlow;src:url(fonts/barlow-latin-600-normal.woff2);font-weight:700}
+body{font:12pt/1.4 Barlow,sans-serif;color:#000;margin:0;padding:12mm}
+section{break-after:page}section:last-of-type{break-after:auto}
+header{display:flex;justify-content:space-between;gap:10mm;border-bottom:1.5pt solid #000;padding-bottom:4mm;margin-bottom:4mm}
+h1{font-size:24pt;line-height:1;margin:0 0 2mm}p{margin:0}.biz{text-align:right}
+table{width:100%;border-collapse:collapse}td{padding:3mm 0;border-bottom:.5pt solid #999;vertical-align:top}
+.q{width:14mm;font-size:16pt;font-weight:700;line-height:1.1}.box{width:7mm}.box::after{content:"";display:block;width:5mm;height:5mm;border:1pt solid #000}
+.pick{margin-top:5mm}@page{margin:0}

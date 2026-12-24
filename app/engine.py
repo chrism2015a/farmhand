@@ -1,0 +1,476 @@
+"""Orders, stock and plates. No network access in this file.
+
+The model, in short:
+
+* A *part* is one printed thing: a plate of a Bambuddy library file that yields
+  ``per_plate`` pieces. A product needs some number of pieces of some parts.
+* All good pieces of a part sit on one shelf, whichever order they were printed
+  for. Orders hold *allocations* on the shelf, oldest order first.
+* Sending an order works out what the shelf and the plates already queued don't
+  cover, and queues whole plates for exactly that. Spare pieces from a plate go
+  to the shelf and count for the next order.
+* An order whose missing pieces no plate will bring is *short*: a print failed,
+  was cancelled, or pieces were scrapped. That needs a person, so nothing is
+  reprinted by itself.
+"""
+
+import html
+import json
+import math
+import re
+from datetime import datetime, timedelta
+
+from . import db
+
+OPEN = ("todo", "production", "pack")
+DEAD_STATUSES = ("cancelled", "refunded", "failed", "trash")
+
+
+def log(order_id: int, text: str) -> None:
+    db.run("INSERT INTO events(order_id,at,text) VALUES(?,?,?)", order_id, db.now(), text)
+
+
+def add_working_days(start: datetime, days: int) -> datetime:
+    while days > 0:
+        start += timedelta(days=1)
+        if start.weekday() < 5:
+            days -= 1
+    return start
+
+
+# ---- stock ---------------------------------------------------------------
+
+
+def move_stock(part_id: int, delta: int, reason: str) -> None:
+    if not delta:
+        return
+    db.run("UPDATE parts SET on_shelf=MAX(0,on_shelf+?) WHERE id=?", delta, part_id)
+    balance = db.val("SELECT on_shelf FROM parts WHERE id=?", part_id)
+    db.run(
+        "INSERT INTO stock_log(part_id,at,delta,balance,reason) VALUES(?,?,?,?,?)",
+        part_id, db.now(), delta, balance, reason,
+    )
+
+
+def incoming(part_id: int) -> int:
+    """Pieces that queued and running plates will still bring."""
+    return db.val(
+        """SELECT COALESCE(SUM(per_plate * CASE WHEN close_remote THEN printing WHEN state='sending' THEN target-credited
+             ELSE pending+printing END),0)
+           FROM batches WHERE part_id=? AND state IN ('sending','active')""",
+        part_id,
+    )
+
+
+def allocate() -> None:
+    """Share the shelves out over the orders in work, oldest first, and move
+    orders between In production and To pack to match."""
+    with db.tx():
+        open_needs = db.rows(
+            """SELECT n.*, o.state FROM needs n JOIN orders o ON o.id=n.order_id
+               WHERE o.state IN ('production','pack') ORDER BY o.released_at, o.id"""
+        )
+        by_part: dict[int, list[dict]] = {}
+        for n in open_needs:
+            by_part.setdefault(n["part_id"], []).append(n)
+        for part_id, needs in by_part.items():
+            free = db.val("SELECT on_shelf FROM parts WHERE id=?", part_id) - sum(n["allocated"] for n in needs)
+            # The shelf was corrected downwards: the newest orders give back first.
+            for n in reversed(needs):
+                if free >= 0:
+                    break
+                give = min(n["allocated"], -free)
+                n["allocated"] -= give
+                free += give
+            for n in needs:
+                take = max(0, min(free, n["qty"] - n["allocated"]))
+                n["allocated"] += take
+                free -= take
+                db.run(
+                    "UPDATE needs SET allocated=? WHERE order_id=? AND part_id=? AND allocated<>?",
+                    n["allocated"], n["order_id"], part_id, n["allocated"],
+                )
+        for o in db.rows("SELECT id, state FROM orders WHERE state IN ('production','pack')"):
+            missing = db.val("SELECT COALESCE(SUM(qty-allocated),0) FROM needs WHERE order_id=?", o["id"])
+            if o["state"] == "production" and not missing:
+                db.run("UPDATE orders SET state='pack' WHERE id=?", o["id"])
+                log(o["id"], "Everything is on the shelf. Ready to pack.")
+            elif o["state"] == "pack" and missing:
+                db.run("UPDATE orders SET state='production' WHERE id=?", o["id"])
+                log(o["id"], "Pieces are missing again. Back in production.")
+
+
+def shortages() -> dict[int, dict[int, int]]:
+    """{order_id: {part_id: pieces}} that neither shelf nor queue will cover."""
+    out: dict[int, dict[int, int]] = {}
+    supply: dict[int, int] = {}
+    for n in db.rows(
+        """SELECT n.* FROM needs n JOIN orders o ON o.id=n.order_id
+           WHERE o.state='production' AND n.qty>n.allocated ORDER BY o.released_at, o.id"""
+    ):
+        left = supply.setdefault(n["part_id"], incoming(n["part_id"]))
+        missing = n["qty"] - n["allocated"]
+        covered = min(left, missing)
+        supply[n["part_id"]] = left - covered
+        if missing > covered:
+            out.setdefault(n["order_id"], {})[n["part_id"]] = missing - covered
+    return out
+
+
+# ---- plates --------------------------------------------------------------
+
+
+def queue_plates(part_id: int, plates: int, order_id: int | None) -> int:
+    """Record plates to print. The worker sends them to Bambuddy."""
+    part = db.one("SELECT * FROM parts WHERE id=?", part_id)
+    number = db.val("SELECT number FROM orders WHERE id=?", order_id) if order_id else None
+    spec = {k: part[k] for k in ("file_id", "plate_id", "plate_name", "target_model", "printer_id")}
+    spec["colors"] = json.loads(part["colors"])
+    return db.run(
+        """INSERT INTO batches(part_id,order_id,name,label,target,per_plate,spec,created_at) VALUES(?,?,?,?,?,?,?,?)""",
+        part_id, order_id, f"#{number} {part['name']}" if number else f"Stock: {part['name']}",
+        f"#{number}" if number else "Stock", plates, part["per_plate"], json.dumps(spec), db.now(),
+    ).lastrowid
+
+
+def print_missing(order_id: int) -> int:
+    """Queue plates for what this order is short of. Returns the plate count."""
+    total = 0
+    with db.tx():
+        for part_id, pieces in shortages().get(order_id, {}).items():
+            # Failed leftovers of this order would sit in Bambuddy as owed forever.
+            db.run(
+                """UPDATE batches SET state='closed', close_remote=(bb_id IS NOT NULL)
+                   WHERE order_id=? AND part_id=? AND (state='failed' OR (state='active' AND pending+printing=0))""",
+                order_id, part_id,
+            )
+            per = db.val("SELECT per_plate FROM parts WHERE id=?", part_id)
+            plates = math.ceil(pieces / per)
+            queue_plates(part_id, plates, order_id)
+            total += plates
+        if total:
+            log(order_id, f"Queued {total} plate{'s' if total != 1 else ''} for printing.")
+    return total
+
+
+# ---- orders --------------------------------------------------------------
+
+
+def items_of(order_id: int) -> list[dict]:
+    return db.rows(
+        """SELECT i.*, p.mode, p.digital, p.ignore_options, p.image, p.variant FROM items i
+           LEFT JOIN products p ON p.id=i.product_id WHERE i.order_id=? ORDER BY i.id""",
+        order_id,
+    )
+
+
+def import_statuses(shop_id: int) -> list[str]:
+    return json.loads(db.val("SELECT import_statuses FROM shops WHERE id=?", shop_id))
+
+
+def blockers(order: dict, items: list[dict] | None = None) -> list[str]:
+    """Why an order in To do can't go by itself. Codes, most fundamental first."""
+    items = items if items is not None else items_of(order["id"])
+    out = []
+    if order["woo_status"] not in import_statuses(order["shop_id"]):
+        out.append("unpaid")
+    live = [i for i in items if i["qty"] > 0 and not i["skip"] and not i["digital"]]
+    if any(i["mode"] is None for i in live):
+        out.append("setup")
+    if not order["approved"]:
+        if any(json.loads(i["options"]) and not i["ignore_options"] for i in live):
+            out.append("personalised")
+        if not db.get("auto_send"):
+            out.append("held")
+    return out
+
+
+def wanted(order_id: int) -> dict[int, int]:
+    need: dict[int, int] = {}
+    for i in items_of(order_id):
+        if i["skip"] or i["digital"] or i["mode"] != "print":
+            continue
+        for pp in db.rows("SELECT part_id, qty FROM product_parts WHERE product_id=?", i["product_id"]):
+            if i["qty"]:
+                need[pp["part_id"]] = need.get(pp["part_id"], 0) + pp["qty"] * i["qty"]
+    return need
+
+
+def set_needs(order_id: int) -> None:
+    need = wanted(order_id)
+    held = {n["part_id"]: n["allocated"] for n in db.rows("SELECT * FROM needs WHERE order_id=?", order_id)}
+    db.run("DELETE FROM needs WHERE order_id=?", order_id)
+    for part_id, qty in need.items():
+        db.run("INSERT INTO needs VALUES(?,?,?,?)", order_id, part_id, qty, min(qty, held.get(part_id, 0)))
+        db.run("UPDATE parts SET archived=0 WHERE id=?", part_id)
+
+
+def release(order_id: int) -> bool:
+    """Send an order to production if nothing blocks it."""
+    with db.tx():
+        order = db.one("SELECT * FROM orders WHERE id=?", order_id)
+        if not order or order["state"] != "todo" or blockers(order):
+            return False
+        set_needs(order_id)
+        db.run("UPDATE orders SET state='production', released_at=?, error=NULL WHERE id=?", db.now(), order_id)
+        log(order_id, "Sent to production.")
+        allocate()
+        print_missing(order_id)
+    return True
+
+
+def release_ready() -> None:
+    for o in db.rows("SELECT id FROM orders WHERE state='todo' ORDER BY placed_at, id"):
+        release(o["id"])
+
+
+def cancel(order_id: int, reason: str, set_aside: bool = False) -> None:
+    with db.tx():
+        db.run("DELETE FROM needs WHERE order_id=?", order_id)
+        queued = db.val(
+            "SELECT COUNT(*) FROM batches WHERE order_id=? AND state IN ('sending','active') AND (pending>0 OR state='sending')",
+            order_id,
+        )
+        db.run(
+            "UPDATE orders SET state='cancelled', set_aside=?, closed_at=?, pending_items=NULL, error=NULL, leftover=? WHERE id=?",
+            int(set_aside), db.now(), int(bool(queued)), order_id,
+        )
+        log(order_id, reason)
+        allocate()
+
+
+def finish(order_id: int, text: str) -> None:
+    """The parcel is gone: its pieces leave the shelf."""
+    with db.tx():
+        order = db.one("SELECT number, state FROM orders WHERE id=?", order_id)
+        if order["state"] == "shipped":
+            return
+        number = order["number"]
+        for n in db.rows("SELECT * FROM needs WHERE order_id=? AND allocated>0", order_id):
+            move_stock(n["part_id"], -n["allocated"], f"Shipped with #{number}")
+        db.run("DELETE FROM needs WHERE order_id=?", order_id)
+        db.run(
+            "UPDATE orders SET state='shipped', closed_at=?, error=NULL, pending_items=NULL WHERE id=?", db.now(), order_id
+        )
+        log(order_id, text)
+        allocate()
+
+
+def plain(text) -> str:
+    """WooCommerce sends names and options as HTML; keep the text."""
+    return html.unescape(re.sub(r"<[^>]+>", " ", str(text or ""))).strip()
+
+
+def options_of(line: dict, attrs: list[str]) -> list[dict]:
+    """What the buyer typed or picked beyond the variation itself."""
+
+    def norm(s) -> str:
+        return str(s).lower().removeprefix("attribute_").removeprefix("pa_").replace("-", " ").replace("_", " ").strip()
+
+    known = {norm(a) for a in attrs}
+    out = []
+    for m in line.get("meta_data") or []:
+        key = str(m.get("key") or "")
+        shown_key, shown = m.get("display_key") or key, m.get("display_value")
+        if not key or key.startswith("_") or norm(key) in known or norm(shown_key) in known:
+            continue
+        if shown is None:
+            shown = m.get("value")
+        if isinstance(shown, (dict, list)) or shown in (None, ""):
+            continue
+        out.append({"name": plain(shown_key)[:80], "value": plain(shown)[:300]})
+    return out
+
+
+def parse_items(shop_id: int, woo: dict, refunded: dict[int, int]) -> list[dict]:
+    out = []
+    for li in woo.get("line_items") or []:
+        product = db.one(
+            "SELECT id, attrs FROM products WHERE shop_id=? AND woo_pid=? AND woo_vid=?",
+            shop_id, li.get("product_id") or 0, li.get("variation_id") or 0,
+        )
+        out.append({
+            "line_id": li["id"],
+            "product_id": product["id"] if product else None,
+            "name": plain(li.get("name") or "Item")[:300],
+            "sku": str(li.get("sku") or "")[:100],
+            "qty": max(0, math.ceil(float(li.get("quantity") or 0)) - refunded.get(li["id"], 0)),
+            "options": json.dumps(options_of(li, json.loads(product["attrs"]) if product else [])),
+        })
+    return out
+
+
+def _same_items(order_id: int, items: list[dict]) -> bool:
+    keys = ("line_id", "product_id", "qty", "options")
+    have = db.rows("SELECT line_id,product_id,qty,options FROM items WHERE order_id=?", order_id)
+    # A line at zero and a line that's gone mean the same thing.
+    return {tuple(i[k] for k in keys) for i in have if i["qty"]} == {tuple(i[k] for k in keys) for i in items if i["qty"]}
+
+
+def replace_items(order_id: int, items: list[dict]) -> None:
+    skipped = {r["line_id"] for r in db.rows("SELECT line_id FROM items WHERE order_id=? AND skip=1", order_id)}
+    db.run("DELETE FROM items WHERE order_id=?", order_id)
+    for i in items:
+        db.run(
+            "INSERT INTO items(order_id,line_id,product_id,name,sku,qty,options,skip) VALUES(?,?,?,?,?,?,?,?)",
+            order_id, i["line_id"], i["product_id"], i["name"], i["sku"], i["qty"], i["options"],
+            int(i["line_id"] in skipped),
+        )
+
+
+def _physical(items: list[dict]) -> bool:
+    return any(
+        i["qty"] and not (i["product_id"] and db.val("SELECT digital FROM products WHERE id=?", i["product_id"]))
+        for i in items
+    )
+
+
+def upsert(shop: dict, woo: dict, refunded: dict[int, int]) -> int | None:
+    """Take in the shop's current version of an order."""
+    status = str(woo.get("status") or "")
+    wanted_statuses = json.loads(shop["import_statuses"])
+    items = parse_items(shop["id"], woo, refunded)
+    with db.tx():
+        order = db.one("SELECT * FROM orders WHERE shop_id=? AND woo_id=?", shop["id"], woo["id"])
+        if order is None:
+            # Orders with nothing to post, such as e-gift cards, never come in.
+            if status not in wanted_statuses or not _physical(items):
+                return None
+            stamp = woo.get("date_paid_gmt") or woo.get("date_created_gmt")
+            placed = datetime.fromisoformat(stamp) if stamp else datetime.fromisoformat(db.now()[:-1])
+            days = int(db.get("handling_days") or 0)
+            ship = woo.get("shipping_lines") or []
+            address = woo.get("shipping") or {}
+            billing = woo.get("billing") or {}
+            oid = db.run(
+                """INSERT INTO orders(shop_id,woo_id,number,woo_status,country,total,currency,shipping,has_note,placed_at,ship_by)
+                   VALUES(?,?,?,?,?,?,?,?,?,?,?)""",
+                shop["id"], woo["id"], str(woo.get("number") or woo["id"]), status,
+                address.get("country") or billing.get("country") or None, str(woo.get("total") or ""),
+                woo.get("currency"), ", ".join(str(s.get("method_title") or "") for s in ship)[:120] or None,
+                int(bool(woo.get("customer_note"))), placed.strftime("%Y-%m-%dT%H:%M:%SZ"),
+                add_working_days(placed, days).date().isoformat() if days else None,
+            ).lastrowid
+            replace_items(oid, items)
+            log(oid, f"Order came in from {shop['name']}.")
+            release(oid)
+            return oid
+
+        oid = order["id"]
+        db.run(
+            "UPDATE orders SET woo_status=?, has_note=? WHERE id=?", status, int(bool(woo.get("customer_note"))), oid
+        )
+        if order["state"] == "shipped":
+            return oid
+        if order["state"] == "cancelled":
+            if status in wanted_statuses and not order["set_aside"]:
+                replace_items(oid, items)
+                db.run("UPDATE orders SET state='todo', approved=0, closed_at=NULL, leftover=0 WHERE id=?", oid)
+                log(oid, "Reopened in the shop.")
+                release(oid)
+            return oid
+        if status in DEAD_STATUSES:
+            cancel(oid, f"The shop marked the order as {'deleted' if status == 'trash' else status}.")
+            return oid
+        if status in ("completed", shop["done_status"]) and status not in wanted_statuses:
+            finish(oid, "Marked complete in the shop.")
+            return oid
+        if _same_items(oid, items):
+            db.run("UPDATE orders SET pending_items=NULL WHERE id=?", oid)
+        elif not any(i["qty"] for i in items):
+            cancel(oid, "Every item was refunded.")
+        elif order["state"] == "todo":
+            replace_items(oid, items)
+        elif order["pending_items"] != json.dumps(items):
+            db.run("UPDATE orders SET pending_items=? WHERE id=?", json.dumps(items), oid)
+            log(oid, "The order was changed in the shop after printing began.")
+        release(oid)
+    return oid
+
+
+def apply_change(order_id: int) -> None:
+    """Take over a change made in the shop after the order went to production."""
+    with db.tx():
+        order = db.one("SELECT * FROM orders WHERE id=?", order_id)
+        if not order["pending_items"] or order["state"] not in ("production", "pack"):
+            return
+        replace_items(order_id, json.loads(order["pending_items"]))
+        if any(i["mode"] is None and i["qty"] and not i["skip"] and not i["digital"] for i in items_of(order_id)):
+            # A new item without a setup: back to the start, plates keep running.
+            db.run("DELETE FROM needs WHERE order_id=?", order_id)
+            db.run("UPDATE orders SET pending_items=NULL, state='todo' WHERE id=?", order_id)
+            log(order_id, "Took over the shop's change. A new item needs a setup.")
+            allocate()
+            return
+        db.run("UPDATE orders SET pending_items=NULL, state='production' WHERE id=?", order_id)
+        log(order_id, "Took over the shop's change.")
+        set_needs(order_id)
+        allocate()
+        print_missing(order_id)
+
+
+# ---- batches reported back by Bambuddy ------------------------------------
+
+
+def record_progress(batch_id: int, remote: dict | None) -> None:
+    """Take in Bambuddy's counts for a batch; None means it's gone there."""
+    with db.tx():
+        b = db.one("SELECT * FROM batches WHERE id=?", batch_id)
+        if not b or b["state"] != "active":
+            return
+        if remote is None:
+            db.run("UPDATE batches SET state='failed', pending=0, printing=0, error=? WHERE id=?",
+                   "The batch was deleted in Bambuddy.", batch_id)
+            return
+        completed = remote["completed_count"]
+        # Clearing the history in Bambuddy lowers the count; it never un-prints.
+        fresh = max(0, completed - b["last_completed"])
+        if fresh:
+            move_stock(b["part_id"], fresh * b["per_plate"], f"Printed: {b['name']}")
+            if b["order_id"]:
+                log(b["order_id"], f"{fresh} plate{'s' if fresh != 1 else ''} finished: {b['name']}")
+        credited = b["credited"] + fresh
+        pending, printing = remote["pending_count"], remote["printing_count"]
+        state, error = "active", None
+        if not pending and not printing:
+            if credited >= b["target"]:
+                state = "done"
+            elif remote["status"] == "cancelled":
+                state, error = "failed", "The prints were cancelled in Bambuddy."
+            else:
+                error = f"{b['target'] - credited} of {b['target']} plates didn't finish."
+        db.run(
+            "UPDATE batches SET credited=?, last_completed=?, pending=?, printing=?, state=?, error=? WHERE id=?",
+            credited, completed, pending, printing, state, error, batch_id,
+        )
+        if error and error != b["error"] and b["order_id"]:
+            log(b["order_id"], error)
+
+
+def drop_queued(order_id: int) -> None:
+    """Take a cancelled order's waiting plates out of Bambuddy's queue. Plates
+    already printing finish, and go to the shelf."""
+    with db.tx():
+        db.run("UPDATE batches SET close_remote=1 WHERE order_id=? AND state IN ('sending','active')", order_id)
+        db.run("UPDATE orders SET leftover=0 WHERE id=?", order_id)
+        log(order_id, "Took its waiting plates out of the queue.")
+
+
+# ---- what needs a person --------------------------------------------------
+
+
+def attention() -> dict[int, list[str]]:
+    """{order_id: reasons} for everything in To do."""
+    out: dict[int, list[str]] = {}
+    for o in db.rows("SELECT * FROM orders WHERE state='todo'"):
+        out[o["id"]] = blockers(o)
+    for oid in shortages():
+        out.setdefault(oid, []).append("short")
+    for o in db.rows("SELECT id, pending_items, leftover, error, state FROM orders WHERE pending_items IS NOT NULL OR leftover=1 OR error IS NOT NULL"):
+        if o["pending_items"]:
+            out.setdefault(o["id"], []).append("changed")
+        if o["leftover"]:
+            out.setdefault(o["id"], []).append("leftover")
+        if o["error"] and o["state"] in OPEN:
+            out.setdefault(o["id"], []).append("error")
+    return out

@@ -1,0 +1,61 @@
+# Farmhand
+
+Takes paid orders from one or more WooCommerce shops, queues the right plates in Bambuddy, tracks the prints, and marks orders complete with tracking.
+
+Needs Bambuddy 1.3.0 or newer (tested with 1.4.1) and WooCommerce over HTTPS (tested with 11.4.1).
+
+## Install
+
+In a Debian 12+ LXC, as root:
+
+    unzip farmhand.zip && cd farmhand && ./install.sh
+
+Or with Docker: `docker compose up -d --build`, then `docker compose logs farmhand` for the setup code.
+
+Open `http://<address>:8095`, enter the setup code and choose a password. To update, run the same command from the new version. Your data stays.
+
+## Connect
+
+1. **Bambuddy**: Settings, API Keys, new key with **Read status** and **Queue**, plus **Send notifications** for messages. If Bambuddy has logins on, create the key as an admin.
+2. **WooCommerce**: Settings, Advanced, REST API, new key with **Read/Write**.
+3. Enter both in Farmhand's Settings. Orders in *processing* come in straight away and wait in To do.
+
+Farmhand only makes outgoing connections, so nothing needs opening on the firewall. New orders arrive within about a minute.
+
+## First orders
+
+1. In Products, set up what each product or variation prints: a sliced file (`.gcode.3mf`) from Bambuddy's library, the plate, and how many good pieces it yields. A product can use several parts.
+2. In To do, press Send on an order and check Bambuddy's queue.
+3. When that looks right, switch on **Send paid orders automatically**.
+
+## How it behaves
+
+- **Stock.** All pieces of a part share one shelf. Spare pieces from a plate go to the next order. Oldest order first.
+- **Failed prints** are never repeated by themselves. The order goes to To do with a button to print what's missing. A plate counts as good when Bambuddy says completed; if pieces are bad, lower the count under Parts and stock.
+- **Personalised items** (any buyer option that isn't the variation) stop in To do.
+- **Virtual products**, such as e-gift cards, are ignored.
+- **Cancelled or changed in the shop**: Farmhand asks what to do with plates still queued.
+- **Shipping** sets the order to *completed*. Tracking goes into the Shipment Tracking or Advanced Shipment Tracking plugin if the shop has one, otherwise into an order note emailed to the buyer.
+- **Privacy.** Names, emails and addresses are not stored, only the country. Buyer options, such as a name to print, are.
+
+Not included: split shipments, postage labels, Shopify and Etsy.
+
+## Behind Nginx Proxy Manager, and in Bambuddy's sidebar
+
+Point a proxy host at port 8095 and use HTTPS. Then add that address in Bambuddy under Settings, Sidebar Links, and as "Address of Farmhand" in Farmhand's Settings. If Bambuddy itself is on HTTPS, Farmhand has to be too, and both should share a domain (`print.example.com`, `orders.example.com`) or sign-in inside the sidebar won't stick.
+
+## Backup
+
+Everything is in `/var/lib/farmhand` (Docker: the `farmhand_data` volume). Keep `secret.key` with the database: it decrypts the saved API keys.
+
+Forgotten password: stop Farmhand, run
+`python3 -c "import sqlite3; c=sqlite3.connect('/var/lib/farmhand/farmhand.db'); c.execute(\"DELETE FROM settings WHERE k='password'\"); c.commit()"`,
+start it again and use the setup code.
+
+## Develop
+
+    python3 -m venv venv && venv/bin/pip install -r requirements.txt pytest
+    venv/bin/uvicorn app.main:app --port 8095
+    venv/bin/python -m pytest
+
+`app/engine.py` holds the rules, `app/worker.py` the syncing, `app/woo.py` and `app/bambuddy.py` the APIs. Fonts: Barlow, SIL Open Font License.

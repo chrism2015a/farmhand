@@ -1,0 +1,299 @@
+"""Engine and worker rules, without a network. Run: pytest"""
+
+import asyncio
+import json
+
+import httpx
+import pytest
+
+from app import db, engine, security, worker
+from app.bambuddy import Bambuddy, BambuddyError
+from app.woo import Woo, WooError, clean_url
+
+
+@pytest.fixture(autouse=True)
+def fresh(tmp_path, monkeypatch):
+    monkeypatch.setattr(db, "DATA_DIR", tmp_path)
+    db.connect(":memory:")
+    db.run("INSERT INTO shops(id,name,url,ck,cs) VALUES(1,'S','https://s.example',?,?)", security.encrypt("ck_1"), security.encrypt("cs_1"))
+    db.run("INSERT INTO products(id,shop_id,woo_pid,name,mode) VALUES(1,1,10,'Dragon','print')")
+    db.run("INSERT INTO parts(id,name,file_id,per_plate,target_model) VALUES(1,'Dragon',5,4,'P1S')")
+    db.run("INSERT INTO product_parts VALUES(1,1,1)")
+    db.put("auto_send", True)
+
+
+def woo_order(oid, qty=1, status="processing", **line):
+    return {"id": oid, "number": str(oid), "status": status, "date_paid_gmt": "2026-01-02T10:00:00", "total": "1", "currency": "GBP",
+            "line_items": [{"id": oid * 10, "product_id": 10, "variation_id": 0, "name": "Dragon", "quantity": qty, "meta_data": [], **line}]}
+
+
+def take(o, refunded=None):
+    return engine.upsert(db.one("SELECT * FROM shops WHERE id=1"), o, refunded or {})
+
+
+def state(oid):
+    return db.val("SELECT state FROM orders WHERE id=?", oid)
+
+
+def plates():
+    return db.val("SELECT COALESCE(SUM(target),0) FROM batches WHERE state IN ('sending','active')")
+
+
+def remote(done=0, pending=0, printing=0, status="active", **kw):
+    return {"completed_count": done, "pending_count": pending, "printing_count": printing, "status": status, **kw}
+
+
+def start_all():
+    db.run("UPDATE batches SET state='active', bb_id=id, pending=target WHERE state='sending'")
+
+
+def test_whole_plates_and_spares_are_shared():
+    a = take(woo_order(1, 3))
+    assert plates() == 1
+    b = take(woo_order(2, 1))  # the fourth piece
+    assert plates() == 1
+    c = take(woo_order(3, 1))
+    assert plates() == 2
+    start_all()
+    engine.record_progress(1, remote(done=1))
+    engine.allocate()
+    assert [state(x) for x in (a, b, c)] == ["pack", "pack", "production"]
+
+
+def test_stock_is_used_before_printing():
+    engine.move_stock(1, 5, "t")
+    a = take(woo_order(1, 3))
+    assert state(a) == "pack" and plates() == 0
+    take(woo_order(2, 7))
+    assert plates() == 2  # 2 free, 5 missing
+
+
+def test_ship_takes_pieces_once():
+    engine.move_stock(1, 5, "t")
+    a = take(woo_order(1, 3))
+    engine.finish(a, "x")
+    engine.finish(a, "x")
+    assert db.val("SELECT on_shelf FROM parts") == 2
+
+
+def test_failed_plate_needs_a_person_and_reprint_is_exact():
+    a = take(woo_order(1, 8))
+    start_all()
+    engine.record_progress(1, remote(done=1))
+    engine.allocate()
+    assert engine.shortages() == {a: {1: 4}}
+    assert plates() == 2  # nothing queued by itself
+    assert engine.print_missing(a) == 1
+    assert engine.print_missing(a) == 0  # pressed twice
+    assert engine.shortages() == {}
+
+
+def test_batch_deleted_in_bambuddy_shows_as_missing():
+    a = take(woo_order(1, 1))
+    start_all()
+    engine.record_progress(1, None)
+    assert a in engine.shortages()
+
+
+def test_progress_is_not_counted_twice_or_lost_when_history_is_cleared():
+    take(woo_order(1, 12))
+    start_all()
+    for r in (remote(1, 2), remote(1, 2), remote(0, 2), remote(1, 1), remote(2)):
+        engine.record_progress(1, r)
+    assert db.val("SELECT on_shelf FROM parts") == 12
+
+
+def test_retry_inside_bambuddy_clears_the_shortage():
+    a = take(woo_order(1, 1))
+    start_all()
+    engine.record_progress(1, remote(0))
+    assert a in engine.shortages()
+    engine.record_progress(1, remote(0, pending=1))
+    assert engine.shortages() == {}
+
+
+def test_personalised_stops_even_with_auto_send():
+    a = take(woo_order(1, meta_data=[{"key": "Name", "value": "Liv"}, {"key": "_hidden", "value": "x"}]))
+    assert engine.attention()[a] == ["personalised"]
+    db.run("UPDATE products SET ignore_options=1")
+    engine.release_ready()
+    assert state(a) == "production"
+
+
+@pytest.mark.parametrize("key", ["pa_size", "size", "Size", "attribute_size"])
+def test_variation_attributes_are_not_personalisation(key):
+    assert engine.options_of({"meta_data": [{"key": key, "value": "L", "display_key": "Size"}]}, ["Size"]) == []
+
+
+def test_refunds_changes_and_cancellation():
+    a = take(woo_order(1, 3))
+    take(woo_order(1, 3), {10: 1})
+    assert "changed" in engine.attention()[a]
+    engine.apply_change(a)
+    assert db.val("SELECT qty FROM needs") == 2
+    take(woo_order(1, 3, status="cancelled"), {10: 1})
+    assert state(a) == "cancelled" and engine.attention()[a] == ["leftover"]
+    take(woo_order(1, 3, status="processing"))
+    assert state(a) == "production"
+    b = take(woo_order(2, 2))
+    take(woo_order(2, 2), {20: 2})
+    assert state(b) == "cancelled"
+
+
+def test_set_aside_stays_aside():
+    a = take(woo_order(1))
+    engine.cancel(a, "x", set_aside=True)
+    take(woo_order(1))
+    assert state(a) == "cancelled"
+
+
+def test_digital_only_orders_stay_out():
+    db.run("UPDATE products SET digital=1")
+    assert take(woo_order(1)) is None
+
+
+def test_completed_in_shop_ships_here():
+    engine.move_stock(1, 1, "t")
+    a = take(woo_order(1))
+    take(woo_order(1, status="completed"))
+    assert state(a) == "shipped" and db.val("SELECT on_shelf FROM parts") == 0
+
+
+def test_working_days():
+    from datetime import datetime
+    assert engine.add_working_days(datetime(2026, 1, 2), 3).day == 7  # Friday, then Mon Tue Wed
+
+
+def test_shop_addresses():
+    assert clean_url("shop.example.com/wp-admin/x") == "https://shop.example.com"
+    with pytest.raises(WooError):
+        clean_url("http://shop.example.com")
+
+
+# ---- worker against a scripted Bambuddy and shop ------------------------------
+
+
+class FakeBambuddy:
+    def __init__(self):
+        self.batches, self.runs, self.lose = {}, [], set()
+
+    def __call__(self, req):
+        body = json.loads(req.content) if req.content else {}
+        path = req.url.path.removeprefix("/api/v1")
+        counts = lambda b: {**b, **remote(pending=sum(r["quantity"] for r in self.runs if r["batch_id"] == b["id"])), "failed_count": 0, "cancelled_count": 0, "skipped_count": 0}
+        if req.method == "POST" and path == "/queue/batches":
+            if body["external_ref"] in self.batches:
+                return httpx.Response(409, json={"detail": "taken"})
+            self.batches[body["external_ref"]] = {"id": len(self.batches) + 1}
+            out = counts(self.batches[body["external_ref"]])
+            if "batch" in self.lose:
+                self.lose.discard("batch")
+                raise httpx.ReadTimeout("lost")
+            return httpx.Response(200, json=out)
+        if req.method == "POST" and path == "/queue/":
+            self.runs.append(body)
+            if "runs" in self.lose:
+                self.lose.discard("runs")
+                raise httpx.ReadTimeout("lost")
+            return httpx.Response(200, json={"id": 1})
+        if req.method == "DELETE":
+            bid = int(path.rsplit("/", 1)[1])
+            self.runs = [r for r in self.runs if r["batch_id"] != bid]
+            return httpx.Response(200, json={})
+        if path == "/queue/batches":
+            ref = req.url.params.get("external_ref")
+            return httpx.Response(200, json=[counts(b) for r, b in self.batches.items() if not ref or r == ref])
+        return httpx.Response(200, json=[])
+
+
+@pytest.fixture
+def bb(monkeypatch):
+    fake = FakeBambuddy()
+    init = Bambuddy.__init__
+
+    def patched(self, *a, **k):
+        init(self, *a, **k)
+        self._http = httpx.AsyncClient(transport=httpx.MockTransport(fake))
+
+    monkeypatch.setattr(Bambuddy, "__init__", patched)
+    db.put("bb_url", "http://bb")
+    return fake
+
+
+@pytest.mark.parametrize("lost", ["batch", "runs"])
+def test_lost_answer_never_prints_twice(bb, lost):
+    take(woo_order(1, 8))
+    bb.lose.add(lost)
+    asyncio.run(worker.sync_bambuddy())
+    assert worker.STATUS["bb_error"]
+    asyncio.run(worker.sync_bambuddy())
+    assert not worker.STATUS["bb_error"]
+    assert sum(r["quantity"] for r in bb.runs) == 2
+
+
+def test_cancel_after_lost_answer_clears_the_queue(bb):
+    a = take(woo_order(1, 8))
+    bb.lose.add("runs")
+    asyncio.run(worker.sync_bambuddy())
+    take(woo_order(1, 8, status="cancelled"))
+    engine.drop_queued(a)
+    asyncio.run(worker.sync_bambuddy())
+    asyncio.run(worker.sync_bambuddy())
+    assert bb.runs == [] and engine.incoming(1) == 0
+
+
+def test_shop_that_drops_the_auth_header(monkeypatch):
+    seen = []
+
+    def shop(req):
+        seen.append(req)
+        return httpx.Response(200, json=[]) if "consumer_key" in req.url.params else httpx.Response(401, json={"message": "no"})
+
+    s = db.one("SELECT * FROM shops")
+
+    async def go():
+        async with Woo(s, transport=httpx.MockTransport(shop)) as w:
+            await w.json("GET", "wc/v3/orders")
+
+    asyncio.run(go())
+    assert db.val("SELECT auth_mode FROM shops") == "query"
+
+
+def _ship(monkeypatch, fail_put_once=True, status="processing", plugin=None):
+    calls = []
+
+    def shop(req):
+        calls.append((req.method, req.url.path, json.loads(req.content) if req.content else None))
+        if req.method == "PUT" and fail_put_once and sum(c[0] == "PUT" for c in calls) == 1:
+            return httpx.Response(500, json={})
+        return httpx.Response(200, json={"id": 1, "number": "1", "status": status, "line_items": []})
+
+    init = Woo.__init__
+    monkeypatch.setattr(Woo, "__init__", lambda self, s, transport=None: init(self, s, httpx.MockTransport(shop)))
+    engine.move_stock(1, 1, "t")
+    a = take(woo_order(1))
+    db.run("UPDATE shops SET tracking_plugin=?", plugin)
+    return a, calls
+
+
+def test_shipping_retry_posts_tracking_once(monkeypatch):
+    a, calls = _ship(monkeypatch)
+    with pytest.raises(WooError):
+        asyncio.run(worker.ship(a, "Evri", "T1", True))
+    assert state(a) == "pack" and "error" in engine.attention()[a]
+    asyncio.run(worker.ship(a, "Evri", "T1", True))
+    assert state(a) == "shipped" and sum(c[1].endswith("/notes") for c in calls) == 1
+
+
+def test_shipping_uses_tracking_plugin(monkeypatch):
+    a, calls = _ship(monkeypatch, fail_put_once=False, plugin="wc-shipment-tracking/v3")
+    asyncio.run(worker.ship(a, "Evri", "T1", True))
+    post = next(c for c in calls if c[0] == "POST")
+    assert post[1].endswith("/wc-shipment-tracking/v3/orders/1/shipment-trackings") and "T1" in post[2]["custom_tracking_link"]
+
+
+def test_order_cancelled_moments_ago_is_not_shipped(monkeypatch):
+    a, calls = _ship(monkeypatch, status="cancelled")
+    with pytest.raises(WooError):
+        asyncio.run(worker.ship(a, "Evri", "T1", True))
+    assert state(a) == "cancelled" and all(c[0] == "GET" for c in calls)

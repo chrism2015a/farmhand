@@ -1,0 +1,9 @@
+services:
+  farmhand:
+    build: .
+    container_name: farmhand
+    ports: ["8095:8095"]
+    volumes: ["farmhand_data:/data"]
+    restart: unless-stopped
+volumes:
+  farmhand_data:
