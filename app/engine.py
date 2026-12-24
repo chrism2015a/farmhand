@@ -53,8 +53,10 @@ def move_stock(part_id: int, delta: int, reason: str) -> None:
 
 
 def incoming(part_id: int) -> int:
-    """Pieces that queued and running plates will still bring."""
-    return db.val(
+    """Pieces that queued and running plates will still bring, and pieces
+    printed for the shelf that nobody has counted in yet."""
+    uncounted = db.val("SELECT COALESCE(SUM(to_count),0) FROM batches WHERE part_id=?", part_id)
+    return uncounted + db.val(
         """SELECT COALESCE(SUM(per_plate * CASE WHEN close_remote THEN printing WHEN state='sending' THEN target-credited
              ELSE pending+printing END),0)
            FROM batches WHERE part_id=? AND state IN ('sending','active')""",
@@ -120,33 +122,63 @@ def shortages() -> dict[int, dict[int, int]]:
 # ---- plates --------------------------------------------------------------
 
 
-def queue_plates(part_id: int, plates: int, order_id: int | None) -> int:
+def queue_plates(part_id: int, plates: int, order_id: int | None, reprint: bool = False) -> int:
     """Record plates to print. The worker sends them to Bambuddy."""
     part = db.one("SELECT * FROM parts WHERE id=?", part_id)
     number = db.val("SELECT number FROM orders WHERE id=?", order_id) if order_id else None
     spec = {k: part[k] for k in ("file_id", "plate_id", "plate_name", "target_model", "printer_id")}
     spec["colors"] = json.loads(part["colors"])
     return db.run(
-        """INSERT INTO batches(part_id,order_id,name,label,target,per_plate,spec,created_at) VALUES(?,?,?,?,?,?,?,?)""",
+        """INSERT INTO batches(part_id,order_id,name,label,target,per_plate,spec,created_at,reprint) VALUES(?,?,?,?,?,?,?,?,?)""",
         part_id, order_id, f"#{number} {part['name']}" if number else f"Stock: {part['name']}",
-        f"#{number}" if number else "Stock", plates, part["per_plate"], json.dumps(spec), db.now(),
+        f"#{number}" if number else "Stock", plates, part["per_plate"], json.dumps(spec), db.now(), int(reprint),
     ).lastrowid
 
 
-def print_missing(order_id: int) -> int:
+def _close_dead(order_id: int, part_id: int) -> None:
+    """Failed leftovers of this order would sit in Bambuddy as owed forever."""
+    db.run(
+        """UPDATE batches SET state='closed', close_remote=(bb_id IS NOT NULL)
+           WHERE order_id=? AND part_id=? AND (state='failed' OR (state='active' AND pending+printing=0))""",
+        order_id, part_id,
+    )
+
+
+def mark_printed(order_id: int) -> int:
+    """The missing pieces exist after all: put them on the shelf, for this order."""
+    total = 0
+    with db.tx():
+        number = db.val("SELECT number FROM orders WHERE id=?", order_id)
+        for part_id, pieces in shortages().get(order_id, {}).items():
+            _close_dead(order_id, part_id)
+            move_stock(part_id, pieces, f"Marked as printed for #{number}")
+            db.run("UPDATE needs SET allocated=allocated+? WHERE order_id=? AND part_id=?", pieces, order_id, part_id)
+            total += pieces
+        if total:
+            log(order_id, f"{total} missing piece{'s' if total != 1 else ''} marked as printed.")
+        allocate()
+    return total
+
+
+def count_in(batch_id: int, checked: int, good: int) -> None:
+    """Pieces printed for the shelf passed their check, or didn't."""
+    with db.tx():
+        b = db.one("SELECT * FROM batches WHERE id=?", batch_id)
+        db.run("UPDATE batches SET to_count=to_count-? WHERE id=?", checked, batch_id)
+        bad = checked - good
+        move_stock(b["part_id"], good, "Printed for the shelf" + (f", {bad} thrown out" if bad else ""))
+        allocate()
+
+
+def print_missing(order_id: int, reprint: bool = False) -> int:
     """Queue plates for what this order is short of. Returns the plate count."""
     total = 0
     with db.tx():
         for part_id, pieces in shortages().get(order_id, {}).items():
-            # Failed leftovers of this order would sit in Bambuddy as owed forever.
-            db.run(
-                """UPDATE batches SET state='closed', close_remote=(bb_id IS NOT NULL)
-                   WHERE order_id=? AND part_id=? AND (state='failed' OR (state='active' AND pending+printing=0))""",
-                order_id, part_id,
-            )
+            _close_dead(order_id, part_id)
             per = db.val("SELECT per_plate FROM parts WHERE id=?", part_id)
             plates = math.ceil(pieces / per)
-            queue_plates(part_id, plates, order_id)
+            queue_plates(part_id, plates, order_id, reprint)
             total += plates
         if total:
             log(order_id, f"Queued {total} plate{'s' if total != 1 else ''} for printing.")
@@ -343,13 +375,14 @@ def upsert(shop: dict, woo: dict, refunded: dict[int, int]) -> int | None:
             address = woo.get("shipping") or {}
             billing = woo.get("billing") or {}
             oid = db.run(
-                """INSERT INTO orders(shop_id,woo_id,number,woo_status,country,total,currency,shipping,has_note,placed_at,ship_by)
-                   VALUES(?,?,?,?,?,?,?,?,?,?,?)""",
+                """INSERT INTO orders(shop_id,woo_id,number,woo_status,country,total,currency,shipping,has_note,placed_at,ship_by,pickup)
+                   VALUES(?,?,?,?,?,?,?,?,?,?,?,?)""",
                 shop["id"], woo["id"], str(woo.get("number") or woo["id"]), status,
                 address.get("country") or billing.get("country") or None, str(woo.get("total") or ""),
                 woo.get("currency"), ", ".join(str(s.get("method_title") or "") for s in ship)[:120] or None,
                 int(bool(woo.get("customer_note"))), placed.strftime("%Y-%m-%dT%H:%M:%SZ"),
                 add_working_days(placed, days).date().isoformat() if days else None,
+                int(any(str(s.get("method_id")) in ("local_pickup", "pickup_location") for s in ship)),
             ).lastrowid
             replace_items(oid, items)
             log(oid, f"Order came in from {shop['name']}.")
@@ -426,9 +459,16 @@ def record_progress(batch_id: int, remote: dict | None) -> None:
         # Clearing the history in Bambuddy lowers the count; it never un-prints.
         fresh = max(0, completed - b["last_completed"])
         if fresh:
-            move_stock(b["part_id"], fresh * b["per_plate"], f"Printed: {b['name']}")
-            if b["order_id"]:
+            if b["order_id"] is None:
+                db.run("UPDATE batches SET to_count=to_count+? WHERE id=?", fresh * b["per_plate"], batch_id)
+            else:
+                move_stock(b["part_id"], fresh * b["per_plate"], f"Printed: {b['name']}")
                 log(b["order_id"], f"{fresh} plate{'s' if fresh != 1 else ''} finished: {b['name']}")
+        lost = remote["failed_count"]
+        if fresh or lost > b["last_failed"]:
+            db.run("INSERT INTO plate_log(part_id,at,good,failed) VALUES(?,?,?,?)",
+                   b["part_id"], db.now(), fresh, max(0, lost - b["last_failed"]))
+        db.run("UPDATE batches SET last_failed=? WHERE id=?", lost, batch_id)
         credited = b["credited"] + fresh
         pending, printing = remote["pending_count"], remote["printing_count"]
         state, error = "active", None
@@ -474,3 +514,29 @@ def attention() -> dict[int, list[str]]:
         if o["error"] and o["state"] in OPEN:
             out.setdefault(o["id"], []).append("error")
     return out
+
+
+def to_count() -> list[dict]:
+    """Stock prints waiting for a look before they count as stock."""
+    return db.rows(
+        """SELECT b.id, b.to_count, b.per_plate, p.name part FROM batches b JOIN parts p ON p.id=b.part_id
+           WHERE b.to_count>0 ORDER BY b.id"""
+    )
+
+
+def stats() -> dict:
+    """The last 14 days, today last."""
+    today = datetime.fromisoformat(db.now()[:-1]).date()
+    days = [(today - timedelta(days=i)).isoformat() for i in range(13, -1, -1)]
+    placed = {r["d"]: r["n"] for r in db.rows("SELECT substr(placed_at,1,10) d, COUNT(*) n FROM orders WHERE placed_at>=? GROUP BY d", days[0])}
+    shipped = db.rows(
+        "SELECT placed_at, closed_at FROM orders WHERE state='shipped' AND closed_at>=?", days[0])
+    waits = [(datetime.fromisoformat(o["closed_at"][:-1]) - datetime.fromisoformat(o["placed_at"][:-1])).total_seconds() / 86400 for o in shipped]
+    plates = lambda since: db.one("SELECT COALESCE(SUM(good),0) good, COALESCE(SUM(failed),0) failed FROM plate_log WHERE at>=?", since)
+    return {
+        "days": [{"day": d, "orders": placed.get(d, 0)} for d in days],
+        "shipped": len(shipped), "shipped_today": sum(o["closed_at"] >= days[-1] for o in shipped),
+        "plates_today": plates(days[-1])["good"], **{f"plates_{k}": v for k, v in plates(days[0]).items()},
+        "days_to_ship": round(sum(waits) / len(waits), 1) if waits else None,
+        "reprints": db.val("SELECT COALESCE(SUM(target),0) FROM batches WHERE reprint=1 AND created_at>=?", days[0]),
+    }

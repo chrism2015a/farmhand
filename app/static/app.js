@@ -82,7 +82,7 @@ function login(me) {
   });
 }
 function nav() {
-  const counts = { todo: inTodo().length, production: inProduction().length, pack: inPack().length, products: S.unset };
+  const counts = { todo: inTodo().length + S.to_count.length, production: inProduction().length, pack: inPack().length, products: S.unset };
   $("nav").innerHTML = put(h`<div class="brand"><img src="/static/icon.svg" alt="">Farmhand</div>
     ${PAGES.map(([k, label]) => h`<a href="#${k}" ${view.name === k ? h`aria-current="page"` : ""}>${label}${counts[k] ? h`<b class="${k === "todo" ? "hot" : ""}">${counts[k]}</b>` : ""}</a>`)}
     <div class="links">${link("Bambuddy", S.bambuddy.set, S.bambuddy.error, S.bambuddy.ok)}${S.shops.map(s => link(s.name, s.enabled, s.last_error, s.last_ok))}</div>`);
@@ -158,7 +158,7 @@ function why(o, r) {
   if (r === "setup") return box("", "Tell Farmhand what to print for the marked items. It remembers for next time.");
   if (r === "personalised") return box("", "The buyer added details. Check them, prepare a file if it needs its own, then send.", has("setup") ? "" : h`<button class="btn main" data-do="send">Checked, send</button>`);
   if (r === "held" && !has("personalised") && !has("setup") && !has("unpaid")) return box("calm", "Ready to go.", h`<button class="btn main" data-do="send">Send to production</button>`);
-  if (r === "short") return box("bad", `Missing: ${o.needs.filter(x => x.short).map(x => `${x.short} × ${x.name}`).join(", ")}. ${[...new Set(o.batches.filter(b => b.error).map(b => b.error))].slice(-1)}`, h`<button class="btn main" data-do="print-missing">Print what's missing</button>`);
+  if (r === "short") return box("bad", `Missing: ${o.needs.filter(x => x.short).map(x => `${x.short} × ${x.name}`).join(", ")}. ${[...new Set(o.batches.filter(b => b.error).map(b => b.error))].slice(-1)}`, h`<button class="btn main" data-do="print-missing">Print what's missing</button><button class="btn" data-do="mark-printed">They're done, mark printed</button>`);
   if (r === "changed") return box("", h`The order was changed in the shop. It's now: ${o.change.map(c => `${c.qty} × ${c.name}`).join(", ")}.`, h`<button class="btn main" data-do="apply-change">Use the new order</button>`);
   if (r === "leftover") return box("bad", `The order was cancelled, but ${o.batches.reduce((a, b) => a + (b.state === "sending" ? b.target : b.pending), 0) || "its"} plates are still waiting to print.`, h`<button class="btn" data-left="1">Print for the shelf</button><button class="btn main" data-left="">Take out of the queue</button>`);
   if (r === "error") return box("bad", o.error, h`<button class="btn main" data-ship="${o.id}">Try again</button>`);
@@ -175,6 +175,20 @@ const empty = (text, button) => h`<div class="empty"><p>${text}</p>${button}</di
 const list = rows => h`<div class="list">${rows}</div>`;
 const setupHint = () => !S.bambuddy.set || !S.shops.length ? empty(!S.bambuddy.set ? "Connect Bambuddy and your WooCommerce shop to start." : "Bambuddy is connected. Add your WooCommerce shop next.", h`<a class="btn main" href="#settings">Open Settings</a>`) : null;
 
+/** Stock prints that wait for someone to check them. */
+const counting = () => S.to_count.length ? h`<section style="margin-bottom:22px"><h2 style="margin-bottom:10px">Stock to count</h2>${list(S.to_count.map(c => h`<div class="order"><b>${c.part}</b>
+  <label class="row" for="good${c.id}">Good pieces <input id="good${c.id}" type="number" min="0" max="${c.to_count}" value="${c.to_count}" style="width:90px"> of ${c.to_count} printed</label>
+  <button class="btn main" data-count="${c.id}" data-of="${c.to_count}">Save count</button></div>`))}</section>` : "";
+/** Fourteen days at a glance. */
+function recent() {
+  const s = S.stats, top = Math.max(...s.days.map(d => d.orders), 1), total = s.days.reduce((a, d) => a + d.orders, 0), made = s.plates_good + s.plates_failed;
+  const fact = (value, label) => h`<div><dt>${label}</dt><dd>${value}</dd></div>`;
+  return h`<section class="recent"><h2>Last 14 days</h2><div class="recentgrid"><figure><figcaption>${n(total, "order")}, by day. Busiest day: ${Math.max(...s.days.map(d => d.orders))}.</figcaption>
+    <ol class="bars">${s.days.map(d => h`<li tabindex="0" aria-label="${date(d.day)}: ${n(d.orders, "order")}" data-tip="${date(d.day)}: ${n(d.orders, "order")}"><i style="height:${d.orders / top * 100}%"></i></li>`)}</ol>
+    <div class="ends"><span>${date(s.days[0].day)}</span><span>Today</span></div></figure>
+    <dl>${fact(s.shipped, "Shipped")}${fact(s.days_to_ship == null ? "–" : `${s.days_to_ship} days`, "Paid to shipped, average")}${fact(s.plates_good, "Plates printed")}${fact(made ? `${s.plates_failed} of ${made}` : "–", "Plates failed")}${fact(s.reprints, "Plates printed again")}${fact(`${s.days.at(-1).orders} in, ${s.shipped_today} out`, "Today")}</dl></div></section>`;
+}
+
 // ---- pages ------------------------------------------------------------------------
 const VIEWS = {
   board() {
@@ -185,12 +199,12 @@ const VIEWS = {
       ${orders.slice(0, 12).map(card)}${orders.length > 12 ? h`<a href="#${page}">${orders.length - 12} more</a>` : ""}${orders.length ? "" : empty(none)}</section>`;
     const lateCount = S.orders.filter(late).length;
     return h`${head("Board", lateCount ? h`<b class="err">${n(lateCount, "order")} past the ship-by date.</b>` : "", h`<button class="btn" data-sync>Check shops now</button>`)}
-      ${setupHint() || h`<div class="board">${col("todo", "To do", "todo", inTodo(), "Nothing needs a decision.")}${col("prod", "In production", "production", inProduction().filter(o => !o.reasons.length), "No order is printing.")}${col("pack", "To pack", "pack", inPack().filter(o => !o.reasons.length), "Finished orders wait here.")}</div>`}`;
+      ${setupHint() || h`<div class="board">${col("todo", "To do", "todo", inTodo(), S.to_count.length ? "Only stock to count. Open To do." : "Nothing needs a decision.")}${col("prod", "In production", "production", inProduction().filter(o => !o.reasons.length), "No order is printing.")}${col("pack", "To pack", "pack", inPack().filter(o => !o.reasons.length), "Finished orders wait here.")}</div>${recent()}`}`;
   },
   todo() {
     const held = S.orders.filter(o => o.reasons.length === 1 && o.reasons[0] === "held");
     return h`${head("To do", "Orders that need a decision from you. Everything else moves by itself.", held.length > 1 ? h`<button class="btn main" data-sendall="${held.map(o => o.id).join()}">Send ${held.length} ready orders</button>` : "")}
-      ${inTodo().length ? list(inTodo().map(o => orderRow(o, o.reasons.map(r => why(o, r)), h`${shopLink(o)}${o.state !== "cancelled" ? h`<button class="btn" data-aside="${o.id}">Set aside</button>` : ""}`))) : setupHint() || empty("Nothing needs a decision.")}`;
+      ${counting()}${inTodo().length ? list(inTodo().map(o => orderRow(o, o.reasons.map(r => why(o, r)), h`${shopLink(o)}${o.state !== "cancelled" ? h`<button class="btn" data-aside="${o.id}">Set aside</button>` : ""}`))) : S.to_count.length ? "" : setupHint() || empty("Nothing needs a decision.")}`;
   },
   production() {
     const orders = inProduction();
@@ -203,14 +217,15 @@ const VIEWS = {
       ${S.stock_batches.length ? h`<h2 style="margin:28px 0 10px">Printing for the shelf</h2>${list(S.stock_batches.map(b => h`<article class="order"><div class="meta">Stock</div><div>${run(b)}</div><div class="side"><button class="btn" data-dismiss="${b.id}">${b.pending || b.state === "sending" ? "Cancel waiting plates" : "Dismiss"}</button></div></article>`))}` : ""}`;
   },
   pack() {
-    const orders = inPack();
+    const all = inPack(), orders = all.filter(o => !o.pickup), pickups = all.filter(o => o.pickup);
     const pick = {};
-    orders.forEach(o => o.needs.forEach(x => { pick[x.name] = (pick[x.name] || 0) + x.qty; }));
-    return h`${head("To pack", "Everything these orders need is on the shelf.", orders.length ? h`<button class="btn" data-packlist>Print pack list</button><button class="btn main" data-shipticked>Ship ticked</button>` : "")}
-      ${Object.keys(pick).length ? h`<details class="panel" style="max-width:none"><summary><b>Pick list for all ${n(orders.length, "order")}</b></summary><div class="row">${Object.entries(pick).sort().map(([k, v]) => h`<span class="tag">${v} × ${k}</span>`)}</div></details>` : ""}
+    all.forEach(o => o.needs.forEach(x => { pick[x.name] = (pick[x.name] || 0) + x.qty; }));
+    return h`${head("To pack", "Everything these orders need is on the shelf.", all.length ? h`<button class="btn" data-packlist>Print pack list</button><button class="btn main" data-shipticked>Ship ticked</button>` : "")}
+      ${Object.keys(pick).length ? h`<details class="panel" style="max-width:none"><summary><b>Pick list for all ${n(all.length, "order")}</b></summary><div class="row">${Object.entries(pick).sort().map(([k, v]) => h`<span class="tag">${v} × ${k}</span>`)}</div></details>` : ""}
       ${orders.length ? h`<label class="check" style="margin:0 0 12px 17px"><input type="checkbox" data-tickall> All orders</label>${list(orders.map(o => orderRow(o,
         h`${o.needs.length ? h`<p style="margin-top:10px"><small>From the shelf: ${o.needs.map(x => `${x.qty} × ${x.name}`).join(", ")}</small></p>` : ""}${o.reasons.map(r => why(o, r))}`,
-        h`<label class="check"><input type="checkbox" data-tick value="${o.id}"> Tick</label><button class="btn main" data-ship="${o.id}">Ship</button>${shopLink(o)}`)))}` : setupHint() || empty("Finished orders wait here until you ship them.")}`;
+        h`<label class="check"><input type="checkbox" data-tick value="${o.id}"> Tick</label><button class="btn main" data-ship="${o.id}">Ship</button>${shopLink(o)}`)))}` : pickups.length ? "" : setupHint() || empty("Finished orders wait here until you ship them.")}
+      ${pickups.length ? h`<h2 style="margin:28px 0 10px">Waiting for pickup</h2>${list(pickups.map(o => orderRow(o, o.reasons.map(r => why(o, r)), h`<button class="btn main" data-pickedup="${o.id}">Picked up</button>${shopLink(o)}`)))}` : ""}`;
   },
   async shipped() {
     const d = await api(`/api/history?${new URLSearchParams({ q: listState.q, archived: listState.archived, days: listState.days })}`);
@@ -232,7 +247,7 @@ const VIEWS = {
   },
   async parts() {
     const parts = await api("/api/parts"), live = parts.filter(p => !p.archived), old = parts.filter(p => p.archived);
-    const row = p => h`<tr><td>${p.name}<br><small>${p.file_name || "No file"}${p.plate_name ? `, ${p.plate_name}` : ""} · ${p.per_plate} per plate</small></td><td class="n"><b>${p.on_shelf}</b></td><td class="n">${p.promised}</td><td class="n">${p.on_shelf - p.promised}</td><td class="n">${p.incoming}</td>
+    const row = p => h`<tr><td>${p.name}<br><small>${p.file_name || "No file"}${p.plate_name ? `, ${p.plate_name}` : ""} · ${p.per_plate} per plate${p.plates.good + p.plates.failed ? ` · ${p.plates.failed} of ${p.plates.good + p.plates.failed} plates failed (${Math.round(100 * p.plates.failed / (p.plates.good + p.plates.failed))}%)` : ""}</small></td><td class="n"><b>${p.on_shelf}</b></td><td class="n">${p.promised}</td><td class="n">${p.on_shelf - p.promised}</td><td class="n">${p.incoming}</td>
       <td>${p.missing ? h`<span class="tag bad">${p.missing} missing</span>` : p.keep_min && p.on_shelf - p.promised + p.incoming < p.keep_min ? h`<span class="tag warn">Below ${p.keep_min}</span>` : ""}</td>
       <td class="n">${p.archived ? h`<button class="btn" data-archivepart="${p.id}" data-to="">Bring back</button>` : h`<button class="btn" data-stock="${p.id}">Count</button> <button class="btn" data-restock="${p.id}">Print</button> <button class="btn" data-part="${p.id}">Edit</button>`}</td></tr>`;
     const table = rows => h`<div class="tablewrap"><table><tr><th>Part</th><th class="n">On shelf</th><th class="n">For orders</th><th class="n">Free</th><th class="n">Printing</th><th></th><th></th></tr>${rows.map(row)}</table></div>`;
@@ -256,6 +271,7 @@ const VIEWS = {
       <h2>Messages</h2>
       <label class="check"><input type="checkbox" name="notify_todo" ${s.notify_todo ? "checked" : ""}><span>An order needs a decision</span></label>
       <label class="check"><input type="checkbox" name="notify_new" ${s.notify_new ? "checked" : ""}><span>A new order came in</span></label>
+      <label class="check"><input type="checkbox" name="notify_pack" ${s.notify_pack ? "checked" : ""}><span>Orders are ready to pack, once a day</span></label>
       <label class="check"><input type="checkbox" name="notify_down" ${s.notify_down ? "checked" : ""}><span>A shop can't be reached for 15 minutes</span></label>
       <label class="check"><input type="checkbox" name="badge" ${s.badge ? "checked" : ""}><span>Show the To do count on Bambuddy's sidebar link</span></label>
       <label class="f">Address of Farmhand<input name="public_url" value="${s.public_url}" placeholder="${location.origin}"><small>Used in messages and for the sidebar count. It must match the link you add in Bambuddy.</small></label>
@@ -271,7 +287,7 @@ const VIEWS = {
       onSubmit($("#f-pw"), f => api("/api/password", "POST", Object.fromEntries(f)), "Password changed.");
       onSubmit($("#f-gen"), f => {
         const body = { handling_days: Number(f.get("handling_days")), public_url: f.get("public_url").trim(), biz_name: f.get("biz_name"), biz_line: f.get("biz_line") };
-        for (const k of ["auto_send", "manual_start", "notify_todo", "notify_new", "notify_down", "badge"]) body[k] = f.has(k);
+        for (const k of ["auto_send", "manual_start", "notify_todo", "notify_new", "notify_pack", "notify_down", "badge"]) body[k] = f.has(k);
         body.carriers = f.get("carriers").split("\n").filter(l => l.trim()).map(l => { const i = l.indexOf("|"); return i < 0 ? { name: l.trim(), url: "" } : { name: l.slice(0, i).trim(), url: l.slice(i + 1).trim() }; });
         return api("/api/settings", "PUT", body);
       }, "Saved.");
@@ -405,7 +421,7 @@ async function stockDialog(p) {
   onSubmit($("form", dlg), f => api(`/api/parts/${p.id}/stock`, "POST", { change: Number(f.get("count")) - p.on_shelf, reason: f.get("reason") }), "Count saved.");
 }
 function restockDialog(p) {
-  openDialog(h`<form class="dlg"><h2>Print ${p.name} for the shelf</h2><label class="f">Plates<input name="plates" type="number" min="1" max="99" value="1" required style="max-width:110px"><small>${n(p.per_plate, "piece")} per plate${p.print_seconds ? `, ${hours(p.print_seconds)} each` : ""}</small></label>
+  openDialog(h`<form class="dlg"><h2>Print ${p.name} for the shelf</h2><label class="f">Plates<input name="plates" type="number" min="1" max="99" value="1" required style="max-width:110px"><small>${n(p.per_plate, "piece")} per plate. You count the good ones in from To do afterwards${p.print_seconds ? `. ${hours(p.print_seconds)} each` : ""}</small></label>
     <p class="err"></p><footer><button class="btn" type="button" data-close>Cancel</button><button class="btn main" type="submit">Queue in Bambuddy</button></footer></form>`);
   onSubmit($("form", dlg), f => api(`/api/parts/${p.id}/restock`, "POST", { plates: Number(f.get("plates")) }), "Queued.");
 }
@@ -442,9 +458,11 @@ document.addEventListener("click", async e => {
   try {
     if (d.open) await openOrder(d.open);
     else if (d.ship) shipDialog([Number(d.ship)]);
+    else if (d.pickedup) await act(b, () => api(`/api/orders/${d.pickedup}/ship`, "POST", { notify: false }), "Marked as picked up.");
+    else if (d.count) await act(b, () => api(`/api/batches/${d.count}/count`, "POST", { checked: Number(d.of), good: Number($(`#good${d.count}`).value) }), "Counted in.");
     else if ("shipticked" in d) shipDialog($$("[data-tick]:checked").map(x => Number(x.value)));
     else if ("packlist" in d) { const ids = $$("[data-tick]:checked").map(x => x.value); open(`/packlist?ids=${(ids.length ? ids : inPack().map(o => o.id)).join()}`, "_blank", "noopener"); }
-    else if (d.do) { if (await act(b, () => api(`/api/orders/${order}/${d.do}`, "POST"), { send: "Sent to production.", "print-missing": r => `${n(r.plates, "plate")} queued.`, "apply-change": "Taken over." }[d.do])) inDialog(); }
+    else if (d.do) { if (await act(b, () => api(`/api/orders/${order}/${d.do}`, "POST"), { send: "Sent to production.", "mark-printed": "Marked as printed.", "print-missing": r => `${n(r.plates, "plate")} queued.`, "apply-change": "Taken over." }[d.do])) inDialog(); }
     else if (d.sendall) await act(b, async () => { for (const id of d.sendall.split(",")) await api(`/api/orders/${id}/send`, "POST"); }, "Sent to production.");
     else if ("left" in d) { if (await act(b, () => api(`/api/orders/${order}/leftover`, "POST", { keep: !!d.left }))) inDialog(); }
     else if (d.skip) { if (await act(b, () => api(`/api/items/${d.skip}/skip`, "POST", { skip: !!d.to }))) inDialog(); }

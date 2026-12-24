@@ -8,7 +8,7 @@ Needs Bambuddy 1.3.0 or newer (tested with 1.4.1) and WooCommerce over HTTPS (te
 
 In a Debian 12+ LXC, as root:
 
-    unzip farmhand.zip && cd farmhand && ./install.sh
+    unzip farmhand.zip && cd farmhand && sh install.sh
 
 Or with Docker: `docker compose up -d --build`, then `docker compose logs farmhand` for the setup code.
 
@@ -31,7 +31,9 @@ Farmhand only makes outgoing connections, so nothing needs opening on the firewa
 ## How it behaves
 
 - **Stock.** All pieces of a part share one shelf. Spare pieces from a plate go to the next order. Oldest order first.
-- **Failed prints** are never repeated by themselves. The order goes to To do with a button to print what's missing. A plate counts as good when Bambuddy says completed; if pieces are bad, lower the count under Parts and stock.
+- **Failed prints** are never repeated by themselves. The order goes to To do, where you print what's missing or mark it as printed. A plate counts as good when Bambuddy says completed; if pieces are bad, lower the count under Parts and stock.
+- **Prints for the shelf** wait in To do until you enter how many are good.
+- **Local pickup** orders have their own list in To pack.
 - **Personalised items** (any buyer option that isn't the variation) stop in To do.
 - **Virtual products**, such as e-gift cards, are ignored.
 - **Cancelled or changed in the shop**: Farmhand asks what to do with plates still queued.

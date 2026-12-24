@@ -145,7 +145,7 @@ def order_view(o: dict, reasons: list[str], short: dict[int, int], full: bool = 
     shop = db.one("SELECT name, url FROM shops WHERE id=?", o["shop_id"])
     out = {k: o[k] for k in (
         "id", "number", "state", "country", "total", "currency", "shipping", "has_note", "placed_at", "ship_by", "error",
-        "carrier", "tracking", "tracking_url", "closed_at", "archived", "set_aside", "woo_status")}
+        "carrier", "tracking", "tracking_url", "closed_at", "archived", "set_aside", "woo_status", "pickup")}
     out |= {
         "shop": shop["name"], "shop_link": f"{shop['url']}/wp-admin/post.php?post={o['woo_id']}&action=edit", "reasons": reasons,
         "items": [{
@@ -182,6 +182,8 @@ async def state():
         "shops": db.rows("SELECT id, name, enabled, last_ok, last_error FROM shops ORDER BY id"),
         "carriers": [c["name"] for c in db.get("carriers")],
         "auto_send": db.get("auto_send"),
+        "to_count": engine.to_count(),
+        "stats": engine.stats(),
         "unset": db.val("SELECT COUNT(*) FROM products WHERE mode IS NULL AND removed=0 AND digital=0"),
     }
 
@@ -242,11 +244,20 @@ async def skip_item(item_id: int, body: Skip):
 @app.post("/api/orders/{order_id}/print-missing", dependencies=[Auth])
 async def print_missing(order_id: int):
     _order(order_id, "production")
-    plates = engine.print_missing(order_id)
+    plates = engine.print_missing(order_id, reprint=True)
     if not plates:
         raise HTTPException(409, "Nothing is missing any more.")
     worker.kick()
     return {"plates": plates}
+
+
+@app.post("/api/orders/{order_id}/mark-printed", dependencies=[Auth])
+async def mark_printed(order_id: int):
+    _order(order_id, "production")
+    if not engine.mark_printed(order_id):
+        raise HTTPException(409, "Nothing is missing any more.")
+    worker.kick()
+    return {"ok": True}
 
 
 @app.post("/api/orders/{order_id}/apply-change", dependencies=[Auth])
@@ -354,6 +365,7 @@ def _part_view(p: dict, short_by_part: dict[int, int] | None = None) -> dict:
     return {
         **p, "colors": json.loads(p["colors"]), "promised": held, "incoming": engine.incoming(p["id"]),
         "missing": (short_by_part or {}).get(p["id"], 0),
+        "plates": db.one("SELECT COALESCE(SUM(good),0) good, COALESCE(SUM(failed),0) failed FROM plate_log WHERE part_id=?", p["id"]),
         "used_by": db.val("SELECT COUNT(*) FROM product_parts WHERE part_id=?", p["id"]),
     }
 
@@ -529,6 +541,23 @@ async def part_log(part_id: int):
     return db.rows("SELECT at, delta, balance, reason FROM stock_log WHERE part_id=? ORDER BY id DESC LIMIT 100", part_id)
 
 
+class CountIn(BaseModel):
+    checked: int = Field(ge=1)
+    good: int = Field(ge=0)
+
+
+@app.post("/api/batches/{batch_id}/count", dependencies=[Auth])
+async def count_batch(batch_id: int, body: CountIn):
+    """``checked`` is what the page showed: another plate may finish meanwhile."""
+    waiting = db.val("SELECT to_count FROM batches WHERE id=?", batch_id)
+    if not waiting or body.checked > waiting:
+        raise HTTPException(409, "These were counted already.")
+    if body.good > body.checked:
+        raise HTTPException(400, f"Only {body.checked} were printed.")
+    engine.count_in(batch_id, body.checked, body.good)
+    return {"ok": True}
+
+
 @app.post("/api/batches/{batch_id}/dismiss", dependencies=[Auth])
 async def dismiss_batch(batch_id: int):
     """Close a stock batch: its waiting plates leave the queue."""
@@ -575,7 +604,7 @@ async def bb_printers():
 
 # ---- settings ---------------------------------------------------------------
 
-PLAIN = ("auto_send", "manual_start", "handling_days", "public_url", "notify_todo", "notify_new", "notify_down", "badge",
+PLAIN = ("auto_send", "manual_start", "handling_days", "public_url", "notify_todo", "notify_new", "notify_pack", "notify_down", "badge",
          "biz_name", "biz_line", "carriers", "bb_url")
 
 
@@ -599,6 +628,7 @@ class SettingsBody(BaseModel):
     public_url: str | None = Field(None, max_length=300, pattern=r"^($|https?://)")
     notify_todo: bool | None = None
     notify_new: bool | None = None
+    notify_pack: bool | None = None
     notify_down: bool | None = None
     badge: bool | None = None
     biz_name: str | None = Field(None, max_length=120)

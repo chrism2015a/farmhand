@@ -40,7 +40,7 @@ def plates():
 
 
 def remote(done=0, pending=0, printing=0, status="active", **kw):
-    return {"completed_count": done, "pending_count": pending, "printing_count": printing, "status": status, **kw}
+    return {"completed_count": done, "pending_count": pending, "printing_count": printing, "failed_count": 0, "status": status, **kw}
 
 
 def start_all():
@@ -101,6 +101,46 @@ def test_progress_is_not_counted_twice_or_lost_when_history_is_cleared():
     for r in (remote(1, 2), remote(1, 2), remote(0, 2), remote(1, 1), remote(2)):
         engine.record_progress(1, r)
     assert db.val("SELECT on_shelf FROM parts") == 12
+
+
+def test_mark_printed_serves_that_order_only():
+    a = take(woo_order(1, 4))
+    b = take(woo_order(2, 4))
+    start_all()
+    engine.record_progress(1, remote(0, failed_count=1))
+    engine.record_progress(2, remote(0, failed_count=1))
+    # b's pieces turn up; a, although older, stays short
+    assert engine.mark_printed(b) == 4
+    assert (state(a), state(b)) == ("production", "pack")
+    assert engine.shortages() == {a: {1: 4}} and engine.mark_printed(b) == 0
+    assert engine.stats()["plates_failed"] == 2
+
+
+def test_stock_prints_count_only_after_a_look():
+    engine.queue_plates(1, 1, None)
+    start_all()
+    engine.record_progress(1, remote(1))
+    assert db.val("SELECT on_shelf FROM parts") == 0 and engine.to_count()[0]["to_count"] == 4
+    a = take(woo_order(1, 4))  # covered by the uncounted pieces, so nothing is queued
+    assert plates() == 0 or db.val("SELECT COUNT(*) FROM batches") == 1
+    engine.count_in(1, 4, 3)
+    assert engine.shortages() == {a: {1: 1}} and engine.to_count() == []
+
+
+def test_pickup_is_recognised():
+    a = take({**woo_order(1), "shipping_lines": [{"method_id": "local_pickup", "method_title": "Collect"}]})
+    assert db.val("SELECT pickup FROM orders WHERE id=?", a) == 1
+
+
+def test_database_of_the_first_version_is_upgraded(tmp_path):
+    path = str(tmp_path / "old.db")
+    c = db.connect(path)
+    c.execute("ALTER TABLE orders DROP COLUMN pickup")
+    c.execute("ALTER TABLE batches DROP COLUMN to_count")
+    c.close()
+    db.connect(path)
+    db.val("SELECT pickup FROM orders")
+    db.val("SELECT to_count FROM batches")
 
 
 def test_retry_inside_bambuddy_clears_the_shortage():
@@ -180,7 +220,7 @@ class FakeBambuddy:
     def __call__(self, req):
         body = json.loads(req.content) if req.content else {}
         path = req.url.path.removeprefix("/api/v1")
-        counts = lambda b: {**b, **remote(pending=sum(r["quantity"] for r in self.runs if r["batch_id"] == b["id"])), "failed_count": 0, "cancelled_count": 0, "skipped_count": 0}
+        counts = lambda b: {**b, **remote(pending=sum(r["quantity"] for r in self.runs if r["batch_id"] == b["id"])), "cancelled_count": 0, "skipped_count": 0}
         if req.method == "POST" and path == "/queue/batches":
             if body["external_ref"] in self.batches:
                 return httpx.Response(409, json={"detail": "taken"})

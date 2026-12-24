@@ -213,7 +213,8 @@ async def ship(order_id: int, carrier: str, tracking: str, notify_buyer: bool) -
                 "UPDATE orders SET carrier=?, tracking=?, tracking_url=?, woo_status=? WHERE id=?",
                 carrier or None, tracking or None, link or None, shop["done_status"], order_id,
             )
-            engine.finish(order_id, f"Shipped{' with ' + carrier if carrier else ''}{', ' + tracking if tracking else ''}.")
+            collected = order["pickup"] and not carrier and not tracking
+            engine.finish(order_id, "Picked up by the buyer." if collected else f"Shipped{' with ' + carrier if carrier else ''}{', ' + tracking if tracking else ''}.")
 
 
 # ---- Bambuddy -------------------------------------------------------------
@@ -330,10 +331,16 @@ async def report() -> None:
         numbers = [db.val("SELECT number FROM orders WHERE id=?", oid) for oid in fresh]
         shown = ", ".join(f"#{n}" for n in numbers[:8]) + (" and more" if len(numbers) > 8 else "")
         await notify("1 order needs you" if len(fresh) == 1 else f"{len(fresh)} orders need you", shown)
+    today = datetime.now()
+    if db.get("notify_pack") and today.hour >= 8 and db.get("pack_told") != today.date().isoformat():
+        waiting = db.val("SELECT COUNT(*) FROM orders WHERE state='pack'")
+        if waiting:
+            db.put("pack_told", today.date().isoformat())
+            await notify("Ready to pack", f"{waiting} order{'s' if waiting != 1 else ''} in To pack")
     if db.get("badge") and db.get("public_url") and db.get("bb_url"):
         try:
             async with Bambuddy() as bb:
-                await bb.raw("PUT", "/external-links/badge", json={"url": db.get("public_url"), "count": len(todo)})
+                await bb.raw("PUT", "/external-links/badge", json={"url": db.get("public_url"), "count": len(todo) + len(engine.to_count())})
         except BambuddyError:
             pass  # no sidebar link yet, or an older Bambuddy
 

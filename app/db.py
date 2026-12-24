@@ -63,9 +63,19 @@ CREATE TABLE IF NOT EXISTS batches (
   pending INTEGER NOT NULL DEFAULT 0, printing INTEGER NOT NULL DEFAULT 0, error TEXT, close_remote INTEGER NOT NULL DEFAULT 0,
   created_at TEXT NOT NULL);
 CREATE INDEX IF NOT EXISTS ix_batches_state ON batches(state);
+CREATE TABLE IF NOT EXISTS plate_log (
+  id INTEGER PRIMARY KEY, part_id INTEGER NOT NULL REFERENCES parts(id) ON DELETE CASCADE, at TEXT NOT NULL,
+  good INTEGER NOT NULL, failed INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS events (
   id INTEGER PRIMARY KEY, order_id INTEGER NOT NULL REFERENCES orders(id) ON DELETE CASCADE, at TEXT NOT NULL, text TEXT NOT NULL);
 """
+
+# Columns added since the first version; older databases get them on start.
+ADDED = {
+    "orders": {"pickup": "INTEGER NOT NULL DEFAULT 0"},
+    "batches": {"last_failed": "INTEGER NOT NULL DEFAULT 0", "reprint": "INTEGER NOT NULL DEFAULT 0",
+                "to_count": "INTEGER NOT NULL DEFAULT 0"},
+}
 
 _conn: sqlite3.Connection | None = None
 
@@ -81,6 +91,11 @@ def connect(path: str | None = None) -> sqlite3.Connection:
     _conn.execute("PRAGMA foreign_keys=ON")
     _conn.execute("PRAGMA busy_timeout=5000")
     _conn.executescript(SCHEMA)
+    for table, columns in ADDED.items():
+        have = {r["name"] for r in _conn.execute(f"PRAGMA table_info({table})")}
+        for name, kind in columns.items():
+            if name not in have:
+                _conn.execute(f"ALTER TABLE {table} ADD COLUMN {name} {kind}")
     return _conn
 
 
@@ -132,6 +147,7 @@ DEFAULTS = {
     "public_url": "",
     "notify_todo": True,
     "notify_new": False,
+    "notify_pack": False,
     "notify_down": True,
     "badge": True,
     "biz_name": "",
