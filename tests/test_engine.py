@@ -411,3 +411,100 @@ def test_struggling_shop_is_asked_less_and_less(shop):
         asyncio.run(worker.sync_shop(1))
         waits.append(worker.wait_minutes(1))
     assert waits == [4, 8, 16, 30, 30, 30] and len(shop.calls) == 6
+
+
+def test_loaded_spools_are_read_from_a_printer_status():
+    from app.bambuddy import spools
+    found = spools({
+        "ams": [{"id": 1, "tray": [{"id": 0, "tray_type": "PLA", "tray_color": "FF0000FF", "tray_sub_brands": "PLA Basic", "tray_info_idx": "GFA00", "remain": 40},
+                                   {"id": 1, "tray_type": "", "tray_color": None}, {"id": 2, "tray_type": "PETG", "tray_color": "bad", "remain": -1}]},
+                {"id": 128, "is_ams_ht": True, "tray": [{"id": 0, "tray_type": "PA", "tray_color": "000000FF"}]}],
+        "vt_tray": [{"id": 254, "tray_type": "TPU", "tray_color": "FFFFFFFF"}]})
+    assert [(s["where"], s["type"], s["color"], s["remain"]) for s in found] == [
+        ("AMS B, slot 1", "PLA", "#FF0000FF", 40), ("AMS B, slot 3", "PETG", "#808080", None),
+        ("AMS HT A", "PA", "#000000FF", None), ("External spool", "TPU", "#FFFFFFFF", None)]
+    assert spools({}) == []
+
+
+WHITE = {"part_id": 1, "target_model": None, "printer_id": 2, "printer_name": "Two",
+         "colors": [{"slot_id": 1, "type": "PLA", "color": "#FFFFFFFF", "force_color_match": True}]}
+
+
+def held(oid, qty):
+    db.put("auto_send", False)
+    a = take(woo_order(oid, qty))
+    db.run("UPDATE orders SET approved=1 WHERE id=?", a)
+    return a
+
+
+def test_other_filament_for_one_order_stays_apart_from_the_stock():
+    engine.move_stock(1, 10, "t")
+    a = held(1, 5)
+    assert engine.release(a, [WHITE])
+    assert plates() == 2 and state(a) == "production"  # the shelf has the usual colour, so it isn't used
+    spec = json.loads(db.val("SELECT spec FROM batches"))
+    assert spec["printer_id"] == 2 and spec["colors"][0]["color"] == "#FFFFFFFF"
+    b = take(woo_order(2, 10))
+    db.run("UPDATE orders SET approved=1 WHERE id=?", b)
+    engine.release(b)
+    assert state(b) == "pack"
+    start_all()
+    engine.record_progress(1, remote(2))
+    engine.allocate()
+    assert state(a) == "pack" and db.val("SELECT on_shelf FROM parts") == 10
+    assert engine.to_count()[0]["to_count"] == 3 and engine.incoming(1) == 0
+    engine.finish(a, "x")
+    assert db.val("SELECT on_shelf FROM parts") == 10
+
+
+def test_other_printer_alone_still_uses_the_stock():
+    engine.move_stock(1, 2, "t")
+    a = held(1, 5)
+    engine.release(a, [{**WHITE, "colors": []}])
+    assert plates() == 1 and db.val("SELECT own FROM needs") == 0
+    assert json.loads(db.val("SELECT spec FROM batches"))["printer_id"] == 2
+
+
+def test_failed_plate_of_an_own_filament_is_reprinted_in_it():
+    a = held(1, 4)
+    engine.release(a, [WHITE])
+    start_all()
+    engine.record_progress(1, remote(0, failed_count=1))
+    engine.move_stock(1, 50, "t")
+    engine.allocate()
+    assert engine.shortages() == {a: {1: 4}}
+    engine.print_missing(a)
+    assert json.loads(db.val("SELECT spec FROM batches ORDER BY id DESC"))["colors"][0]["color"] == "#FFFFFFFF"
+
+
+def test_cancelled_order_leaves_its_own_pieces_to_be_checked():
+    a = held(1, 8)
+    engine.release(a, [WHITE])
+    start_all()
+    engine.record_progress(1, remote(1, 1))
+    engine.cancel(a, "x")
+    engine.record_progress(1, remote(2))
+    assert engine.to_count()[0]["to_count"] == 8 and db.val("SELECT on_shelf FROM parts") == 0
+
+
+def test_switching_filament_for_the_missing_rest():
+    a = held(1, 8)
+    engine.release(a)
+    start_all()
+    engine.record_progress(1, remote(1, failed_count=1))
+    engine.allocate()
+    engine.choose(a, [WHITE])
+    assert db.val("SELECT on_shelf FROM parts") == 0 and engine.shortages() == {a: {1: 4}}
+    engine.print_missing(a)
+    start_all()
+    engine.record_progress(2, remote(1))
+    engine.allocate()
+    assert state(a) == "pack"
+
+
+def test_everything_can_be_printed_new_despite_stock():
+    engine.move_stock(1, 10, "t")
+    assert engine.spare(1) == 10
+    a = held(1, 5)
+    engine.release(a, [{**WHITE, "colors": [], "fresh": True}])
+    assert plates() == 2 and state(a) == "production" and engine.spare(1) == 10

@@ -12,6 +12,9 @@ The model, in short:
 * An order whose missing pieces no plate will bring is *short*: a print failed,
   was cancelled, or pieces were scrapped. That needs a person, so nothing is
   reprinted by itself.
+* A part's filament can be changed for one order when it's sent. That order's
+  need is then its *own*: its pieces never touch the shelf, because everything on
+  the shelf is taken to be interchangeable.
 """
 
 import html
@@ -55,12 +58,28 @@ def move_stock(part_id: int, delta: int, reason: str) -> None:
 def incoming(part_id: int) -> int:
     """Pieces that queued and running plates will still bring, and pieces
     printed for the shelf that nobody has counted in yet."""
-    uncounted = db.val("SELECT COALESCE(SUM(to_count),0) FROM batches WHERE part_id=?", part_id)
+    uncounted = db.val("SELECT COALESCE(SUM(to_count),0) FROM batches WHERE part_id=? AND own=0", part_id)
     return uncounted + db.val(
         """SELECT COALESCE(SUM(per_plate * CASE WHEN close_remote THEN printing WHEN state='sending' THEN target-credited
              ELSE pending+printing END),0)
-           FROM batches WHERE part_id=? AND state IN ('sending','active')""",
+           FROM batches WHERE part_id=? AND own=0 AND state IN ('sending','active')""",
         part_id,
+    )
+
+
+def spare(part_id: int) -> int:
+    """Pieces on the shelf or on the way that no order needs yet."""
+    needed = db.val("SELECT COALESCE(SUM(n.qty),0) FROM needs n JOIN orders o ON o.id=n.order_id "
+                    "WHERE n.part_id=? AND n.own=0 AND o.state IN ('production','pack')", part_id)
+    return max(0, db.val("SELECT on_shelf FROM parts WHERE id=?", part_id) + incoming(part_id) - needed)
+
+
+def own_incoming(order_id: int, part_id: int) -> int:
+    return db.val(
+        """SELECT COALESCE(SUM(per_plate * CASE WHEN close_remote THEN printing WHEN state='sending' THEN target-credited
+             ELSE pending+printing END),0)
+           FROM batches WHERE order_id=? AND part_id=? AND own=1 AND state IN ('sending','active')""",
+        order_id, part_id,
     )
 
 
@@ -70,7 +89,7 @@ def allocate() -> None:
     with db.tx():
         open_needs = db.rows(
             """SELECT n.*, o.state FROM needs n JOIN orders o ON o.id=n.order_id
-               WHERE o.state IN ('production','pack') ORDER BY o.released_at, o.id"""
+               WHERE o.state IN ('production','pack') AND n.own=0 ORDER BY o.released_at, o.id"""
         )
         by_part: dict[int, list[dict]] = {}
         for n in open_needs:
@@ -110,6 +129,11 @@ def shortages() -> dict[int, dict[int, int]]:
         """SELECT n.* FROM needs n JOIN orders o ON o.id=n.order_id
            WHERE o.state='production' AND n.qty>n.allocated ORDER BY o.released_at, o.id"""
     ):
+        if n["own"]:
+            coming = own_incoming(n["order_id"], n["part_id"])
+            if n["qty"] - n["allocated"] > coming:
+                out.setdefault(n["order_id"], {})[n["part_id"]] = n["qty"] - n["allocated"] - coming
+            continue
         left = supply.setdefault(n["part_id"], incoming(n["part_id"]))
         missing = n["qty"] - n["allocated"]
         covered = min(left, missing)
@@ -122,16 +146,47 @@ def shortages() -> dict[int, dict[int, int]]:
 # ---- plates --------------------------------------------------------------
 
 
-def queue_plates(part_id: int, plates: int, order_id: int | None, reprint: bool = False) -> int:
+def same_filament(a: list[dict], b: list[dict]) -> bool:
+    def key(colors):
+        return sorted((c["slot_id"], c["type"].upper(), c["color"].lstrip("#")[:6].lower(), c.get("tray_info_idx") or "") for c in colors)
+
+    return key(a) == key(b)
+
+
+def _to_check(order_id: int, part_id: int, pieces: int) -> None:
+    """Pieces in an order's own filament that it no longer needs: a person
+    decides whether they count as stock."""
+    if pieces > 0:
+        db.run("UPDATE batches SET to_count=to_count+? WHERE id=(SELECT MAX(id) FROM batches WHERE order_id=? AND part_id=? AND own=1)",
+               pieces, order_id, part_id)
+
+
+def choose(order_id: int, choices: list[dict]) -> None:
+    """Printer and filament for this order only, instead of the part's own."""
+    for c in choices:
+        need = db.one("SELECT * FROM needs WHERE order_id=? AND part_id=?", order_id, c["part_id"])
+        if not need:
+            continue
+        usual = json.loads(db.val("SELECT colors FROM parts WHERE id=?", c["part_id"]))
+        own = need["own"] or c.get("fresh") or not same_filament(usual, c["colors"])
+        if own and not need["own"] and need["allocated"]:
+            number = db.val("SELECT number FROM orders WHERE id=?", order_id)
+            move_stock(c["part_id"], -need["allocated"], f"Kept for #{number}")
+        db.run("UPDATE needs SET own=?, choice=? WHERE order_id=? AND part_id=?", int(own), json.dumps(c), order_id, c["part_id"])
+
+
+def queue_plates(part_id: int, plates: int, order_id: int | None, reprint: bool = False, choice: dict | None = None, own: bool = False) -> int:
     """Record plates to print. The worker sends them to Bambuddy."""
     part = db.one("SELECT * FROM parts WHERE id=?", part_id)
     number = db.val("SELECT number FROM orders WHERE id=?", order_id) if order_id else None
-    spec = {k: part[k] for k in ("file_id", "plate_id", "plate_name", "target_model", "printer_id")}
+    spec = {k: part[k] for k in ("file_id", "plate_id", "plate_name", "target_model", "printer_id", "printer_name")}
     spec["colors"] = json.loads(part["colors"])
+    if choice:
+        spec |= {k: choice.get(k) for k in ("target_model", "printer_id", "printer_name", "colors")}
     return db.run(
-        """INSERT INTO batches(part_id,order_id,name,label,target,per_plate,spec,created_at,reprint) VALUES(?,?,?,?,?,?,?,?,?)""",
+        """INSERT INTO batches(part_id,order_id,name,label,target,per_plate,spec,created_at,reprint,own) VALUES(?,?,?,?,?,?,?,?,?,?)""",
         part_id, order_id, f"#{number} {part['name']}" if number else f"Stock: {part['name']}",
-        f"#{number}" if number else "Stock", plates, part["per_plate"], json.dumps(spec), db.now(), int(reprint),
+        f"#{number}" if number else "Stock", plates, part["per_plate"], json.dumps(spec), db.now(), int(reprint), int(own),
     ).lastrowid
 
 
@@ -151,7 +206,8 @@ def mark_printed(order_id: int) -> int:
         number = db.val("SELECT number FROM orders WHERE id=?", order_id)
         for part_id, pieces in shortages().get(order_id, {}).items():
             _close_dead(order_id, part_id)
-            move_stock(part_id, pieces, f"Marked as printed for #{number}")
+            if not db.val("SELECT own FROM needs WHERE order_id=? AND part_id=?", order_id, part_id):
+                move_stock(part_id, pieces, f"Marked as printed for #{number}")
             db.run("UPDATE needs SET allocated=allocated+? WHERE order_id=? AND part_id=?", pieces, order_id, part_id)
             total += pieces
         if total:
@@ -166,7 +222,7 @@ def count_in(batch_id: int, checked: int, good: int) -> None:
         b = db.one("SELECT * FROM batches WHERE id=?", batch_id)
         db.run("UPDATE batches SET to_count=to_count-? WHERE id=?", checked, batch_id)
         bad = checked - good
-        move_stock(b["part_id"], good, "Printed for the shelf" + (f", {bad} thrown out" if bad else ""))
+        move_stock(b["part_id"], good, "Counted in after printing" + (f", {bad} left out" if bad else ""))
         allocate()
 
 
@@ -178,7 +234,8 @@ def print_missing(order_id: int, reprint: bool = False) -> int:
             _close_dead(order_id, part_id)
             per = db.val("SELECT per_plate FROM parts WHERE id=?", part_id)
             plates = math.ceil(pieces / per)
-            queue_plates(part_id, plates, order_id, reprint)
+            need = db.one("SELECT own, choice FROM needs WHERE order_id=? AND part_id=?", order_id, part_id)
+            queue_plates(part_id, plates, order_id, reprint, json.loads(need["choice"]) if need["choice"] else None, bool(need["own"]))
             total += plates
         if total:
             log(order_id, f"Queued {total} plate{'s' if total != 1 else ''} for printing.")
@@ -230,20 +287,26 @@ def wanted(order_id: int) -> dict[int, int]:
 
 def set_needs(order_id: int) -> None:
     need = wanted(order_id)
-    held = {n["part_id"]: n["allocated"] for n in db.rows("SELECT * FROM needs WHERE order_id=?", order_id)}
+    held = {n["part_id"]: n for n in db.rows("SELECT * FROM needs WHERE order_id=?", order_id)}
     db.run("DELETE FROM needs WHERE order_id=?", order_id)
+    for part_id, old in held.items():
+        if old["own"]:
+            _to_check(order_id, part_id, old["allocated"] - need.get(part_id, 0))
     for part_id, qty in need.items():
-        db.run("INSERT INTO needs VALUES(?,?,?,?)", order_id, part_id, qty, min(qty, held.get(part_id, 0)))
+        old = held.get(part_id) or {"allocated": 0, "own": 0, "choice": None}
+        db.run("INSERT INTO needs(order_id,part_id,qty,allocated,own,choice) VALUES(?,?,?,?,?,?)",
+               order_id, part_id, qty, min(qty, old["allocated"]), old["own"], old["choice"])
         db.run("UPDATE parts SET archived=0 WHERE id=?", part_id)
 
 
-def release(order_id: int) -> bool:
+def release(order_id: int, choices: list[dict] | None = None) -> bool:
     """Send an order to production if nothing blocks it."""
     with db.tx():
         order = db.one("SELECT * FROM orders WHERE id=?", order_id)
         if not order or order["state"] != "todo" or blockers(order):
             return False
         set_needs(order_id)
+        choose(order_id, choices or [])
         db.run("UPDATE orders SET state='production', released_at=?, error=NULL WHERE id=?", db.now(), order_id)
         log(order_id, "Sent to production.")
         allocate()
@@ -256,9 +319,15 @@ def release_ready() -> None:
         release(o["id"])
 
 
+def _drop_needs(order_id: int) -> None:
+    for n in db.rows("SELECT * FROM needs WHERE order_id=? AND own=1", order_id):
+        _to_check(order_id, n["part_id"], n["allocated"])
+    db.run("DELETE FROM needs WHERE order_id=?", order_id)
+
+
 def cancel(order_id: int, reason: str, set_aside: bool = False) -> None:
     with db.tx():
-        db.run("DELETE FROM needs WHERE order_id=?", order_id)
+        _drop_needs(order_id)
         queued = db.val(
             "SELECT COUNT(*) FROM batches WHERE order_id=? AND state IN ('sending','active') AND (pending>0 OR state='sending')",
             order_id,
@@ -278,7 +347,7 @@ def finish(order_id: int, text: str) -> None:
         if order["state"] == "shipped":
             return
         number = order["number"]
-        for n in db.rows("SELECT * FROM needs WHERE order_id=? AND allocated>0", order_id):
+        for n in db.rows("SELECT * FROM needs WHERE order_id=? AND allocated>0 AND own=0", order_id):
             move_stock(n["part_id"], -n["allocated"], f"Shipped with #{number}")
         db.run("DELETE FROM needs WHERE order_id=?", order_id)
         db.run(
@@ -430,7 +499,7 @@ def apply_change(order_id: int) -> None:
         replace_items(order_id, json.loads(order["pending_items"]))
         if any(i["mode"] is None and i["qty"] and not i["skip"] and not i["digital"] for i in items_of(order_id)):
             # A new item without a setup: back to the start, plates keep running.
-            db.run("DELETE FROM needs WHERE order_id=?", order_id)
+            _drop_needs(order_id)
             db.run("UPDATE orders SET pending_items=NULL, state='todo' WHERE id=?", order_id)
             log(order_id, "Took over the shop's change. A new item needs a setup.")
             allocate()
@@ -459,7 +528,14 @@ def record_progress(batch_id: int, remote: dict | None) -> None:
         # Clearing the history in Bambuddy lowers the count; it never un-prints.
         fresh = max(0, completed - b["last_completed"])
         if fresh:
-            if b["order_id"] is None:
+            if b["own"]:
+                pieces = fresh * b["per_plate"]
+                need = db.one("SELECT * FROM needs WHERE order_id=? AND part_id=? AND own=1", b["order_id"], b["part_id"])
+                take = min(pieces, need["qty"] - need["allocated"]) if need else 0
+                if take:
+                    db.run("UPDATE needs SET allocated=allocated+? WHERE order_id=? AND part_id=?", take, b["order_id"], b["part_id"])
+                db.run("UPDATE batches SET to_count=to_count+? WHERE id=?", pieces - take, batch_id)
+            elif b["order_id"] is None:
                 db.run("UPDATE batches SET to_count=to_count+? WHERE id=?", fresh * b["per_plate"], batch_id)
             else:
                 move_stock(b["part_id"], fresh * b["per_plate"], f"Printed: {b['name']}")
@@ -517,9 +593,9 @@ def attention() -> dict[int, list[str]]:
 
 
 def to_count() -> list[dict]:
-    """Stock prints waiting for a look before they count as stock."""
+    """Prints waiting for a look before they count as stock."""
     return db.rows(
-        """SELECT b.id, b.to_count, b.per_plate, p.name part FROM batches b JOIN parts p ON p.id=b.part_id
+        """SELECT b.id, b.to_count, b.per_plate, b.own, b.spec, p.name part FROM batches b JOIN parts p ON p.id=b.part_id
            WHERE b.to_count>0 ORDER BY b.id"""
     )
 

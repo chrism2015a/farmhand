@@ -17,7 +17,7 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
 from . import db, engine, security, woo, worker
-from .bambuddy import Bambuddy, BambuddyError
+from .bambuddy import Bambuddy, BambuddyError, spools
 from .woo import Woo, WooError, clean_url
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
@@ -163,6 +163,12 @@ async def change_password(body: NewPassword, request: Request, response: Respons
 # ---- orders ---------------------------------------------------------------
 
 
+def _on(spec: str) -> dict:
+    """What a batch prints on and with."""
+    s = json.loads(spec)
+    return {k: s.get(k) for k in ("target_model", "printer_id", "printer_name", "colors")}
+
+
 def order_view(o: dict, reasons: list[str], short: dict[int, int], full: bool = False) -> dict:
     shop = db.one("SELECT name, url FROM shops WHERE id=?", o["shop_id"])
     out = {k: o[k] for k in (
@@ -175,10 +181,10 @@ def order_view(o: dict, reasons: list[str], short: dict[int, int], full: bool = 
             "options": json.loads(i["options"]), "skip": i["skip"], "digital": i["digital"], "mode": i["mode"],
         } for i in engine.items_of(o["id"]) if i["qty"]],
         "needs": [{**n, "short": short.get(n["part_id"], 0)} for n in db.rows(
-            "SELECT n.part_id, n.qty, n.allocated, p.name FROM needs n JOIN parts p ON p.id=n.part_id WHERE order_id=? ORDER BY p.name", o["id"])],
+            "SELECT n.part_id, n.qty, n.allocated, n.own, p.name FROM needs n JOIN parts p ON p.id=n.part_id WHERE order_id=? ORDER BY p.name", o["id"])],
         "batches": [{
             **{k: b[k] for k in ("id", "bb_id", "name", "target", "per_plate", "state", "credited", "pending", "printing", "error")},
-            "part": b["part_name"], "live": worker.LIVE.get(b["id"], []),
+            "part": b["part_name"], "live": worker.LIVE.get(b["id"], []), **_on(b["spec"]),
         } for b in db.rows(
             "SELECT b.*, p.name part_name FROM batches b JOIN parts p ON p.id=b.part_id WHERE order_id=? AND state<>'closed' ORDER BY b.id", o["id"])],
     }
@@ -197,14 +203,15 @@ async def state():
     orders.sort(key=lambda o: (o["ship_by"] or "9999", o["placed_at"], o["id"]))
     return {
         "orders": [order_view(o, todo.get(o["id"], []), short.get(o["id"], {})) for o in orders],
-        "stock_batches": [{**b, "live": worker.LIVE.get(b["id"], [])} for b in db.rows(
-            """SELECT b.id, b.bb_id, b.name, b.target, b.per_plate, b.state, b.credited, b.pending, b.printing, b.error, p.name part
+        "stock_batches": [{**b, **_on(b["spec"]), "live": worker.LIVE.get(b["id"], [])} for b in db.rows(
+            """SELECT b.id, b.bb_id, b.name, b.target, b.per_plate, b.state, b.credited, b.pending, b.printing, b.error, b.spec, p.name part
                FROM batches b JOIN parts p ON p.id=b.part_id WHERE b.order_id IS NULL AND b.state IN ('sending','active','failed') ORDER BY b.id""")],
         "bambuddy": {"set": bool(db.get("bb_url")), "url": db.get("bb_url"), "ok": worker.STATUS["bb_ok"], "error": worker.STATUS["bb_error"]},
         "shops": db.rows("SELECT id, name, enabled, last_ok, last_error FROM shops ORDER BY id"),
         "carriers": [c["name"] for c in db.get("carriers")],
         "auto_send": db.get("auto_send"),
-        "to_count": engine.to_count(),
+        "to_count": [{**{k: v for k, v in c.items() if k != "spec"}, **_on(c["spec"])} for c in engine.to_count()],
+        "ask_at_send": db.get("ask_at_send"),
         "stats": engine.stats(),
         "unset": db.val("SELECT COUNT(*) FROM products WHERE mode IS NULL AND removed=0 AND digital=0"),
     }
@@ -236,11 +243,61 @@ async def get_order(order_id: int):
     return order_view(_order(order_id), engine.attention().get(order_id, []), engine.shortages().get(order_id, {}), full=True)
 
 
+class Target(BaseModel):
+    """A printer, or any of a model, and the filaments."""
+
+    target_model: str | None = Field(None, max_length=50)
+    printer_id: int | None = None
+    printer_name: str | None = Field(None, max_length=120)
+    colors: list[dict] = Field([], max_length=16)
+
+    def clean(self) -> dict:
+        if not self.printer_id and not self.target_model:
+            raise HTTPException(400, "Choose a printer model or one printer. Without it the print would wait in Bambuddy for ever.")
+        try:
+            colors = [{
+                "slot_id": int(c["slot_id"]), "type": str(c.get("type") or ""), "color": str(c["color"])[:9], "force_color_match": True,
+                **{k: str(c[k])[:80] for k in ("tray_info_idx", "color_name") if c.get(k)},
+            } for c in self.colors if c.get("color")]
+        except (KeyError, ValueError, TypeError):
+            raise HTTPException(400, "A filament choice is incomplete.") from None
+        return {"target_model": None if self.printer_id else self.target_model, "printer_id": self.printer_id,
+                "printer_name": self.printer_name if self.printer_id else None, "colors": colors}
+
+
+class Choice(Target):
+    part_id: int
+    fresh: bool = False  # print it all, even if there is stock
+
+
+class Choices(BaseModel):
+    choices: list[Choice] = Field([], max_length=50)
+
+    def clean(self) -> list[dict]:
+        return [{"part_id": c.part_id, "fresh": c.fresh, **c.clean()} for c in self.choices]
+
+
+@app.get("/api/orders/{order_id}/parts", dependencies=[Auth])
+async def order_parts(order_id: int):
+    """What sending the order, or printing what it lacks, would print."""
+    o = _order(order_id, "todo", "production")
+    pieces = engine.wanted(order_id) if o["state"] == "todo" else engine.shortages().get(order_id, {})
+    chosen = {n["part_id"]: json.loads(n["choice"]) for n in db.rows("SELECT * FROM needs WHERE order_id=? AND choice IS NOT NULL", order_id)}
+    out = []
+    for part_id, qty in pieces.items():
+        p = _part_view(_part(part_id))
+        out.append({**{k: p[k] for k in ("id", "name", "file_id", "file_name", "plate_id", "per_plate", "target_model", "printer_id", "printer_name", "colors")},
+                    "usual_colors": p["colors"], **{k: v for k, v in chosen.get(part_id, {}).items() if k not in ("part_id", "fresh")},
+                    "pieces": qty, "free": engine.spare(part_id)})
+    return out
+
+
 @app.post("/api/orders/{order_id}/send", dependencies=[Auth])
-async def send(order_id: int):
+async def send(order_id: int, body: Choices | None = None):
+    choices = body.clean() if body else []
     o = _order(order_id, "todo")
     db.run("UPDATE orders SET approved=1 WHERE id=?", order_id)
-    if not engine.release(order_id):
+    if not engine.release(order_id, choices):
         left = engine.blockers({**o, "approved": 1})
         raise HTTPException(409, "Set up its products first." if "setup" in left else "The shop doesn't have this order as paid.")
     worker.kick()
@@ -264,8 +321,10 @@ async def skip_item(item_id: int, body: Skip):
 
 
 @app.post("/api/orders/{order_id}/print-missing", dependencies=[Auth])
-async def print_missing(order_id: int):
+async def print_missing(order_id: int, body: Choices | None = None):
+    choices = body.clean() if body else []
     _order(order_id, "production")
+    engine.choose(order_id, choices)
     plates = engine.print_missing(order_id, reprint=True)
     if not plates:
         raise HTTPException(409, "Nothing is missing any more.")
@@ -406,7 +465,7 @@ def _packlist_page(ids: list[int]) -> str:
 
 
 def _part_view(p: dict, short_by_part: dict[int, int] | None = None) -> dict:
-    held = db.val("SELECT COALESCE(SUM(allocated),0) FROM needs WHERE part_id=?", p["id"])
+    held = db.val("SELECT COALESCE(SUM(allocated),0) FROM needs WHERE part_id=? AND own=0", p["id"])
     return {
         **p, "colors": json.loads(p["colors"]), "promised": held, "incoming": engine.incoming(p["id"]),
         "missing": (short_by_part or {}).get(p["id"], 0),
@@ -491,29 +550,21 @@ async def parts():
     return [_part_view(p, missing) for p in db.rows("SELECT * FROM parts ORDER BY archived, name COLLATE NOCASE")]
 
 
-class PartBody(BaseModel):
+class PartBody(Target):
     name: str = Field(min_length=1, max_length=120)
     file_id: int
     file_name: str = Field(max_length=255)
     plate_id: int | None = None
     plate_name: str | None = Field(None, max_length=255)
     per_plate: int = Field(ge=1, le=999)
-    target_model: str | None = Field(None, max_length=50)
-    printer_id: int | None = None
-    colors: list[dict] = Field([], max_length=16)
     print_seconds: int | None = None
     grams: float | None = None
     keep_min: int = Field(0, ge=0, le=9999)
 
 
 def _part_values(b: PartBody) -> dict:
-    if not b.printer_id and not b.target_model:
-        raise HTTPException(400, "Choose a printer model or one printer. Without it the print would wait in Bambuddy for ever.")
-    colors = [{
-        "slot_id": int(c["slot_id"]), "type": str(c.get("type") or ""), "color": str(c["color"])[:9], "force_color_match": True,
-    } for c in b.colors if c.get("color")]
-    return b.model_dump() | {
-        "colors": json.dumps(colors), "name": b.name.strip(), "target_model": None if b.printer_id else b.target_model}
+    v = b.model_dump() | b.clean()
+    return v | {"name": b.name.strip(), "colors": json.dumps(v["colors"])}
 
 
 @app.post("/api/parts", dependencies=[Auth])
@@ -557,13 +608,14 @@ async def count_stock(part_id: int, body: StockCount):
 
 class Restock(BaseModel):
     plates: int = Field(ge=1, le=99)
+    choice: Target | None = None
 
 
 @app.post("/api/parts/{part_id}/restock", dependencies=[Auth])
 async def restock(part_id: int, body: Restock):
     if not _part(part_id)["file_id"]:
         raise HTTPException(400, "This part has no print file.")
-    engine.queue_plates(part_id, body.plates, None)
+    engine.queue_plates(part_id, body.plates, None, choice=body.choice.clean() if body.choice else None)
     worker.kick()
     return {"ok": True}
 
@@ -644,12 +696,22 @@ async def bb_thumb(file_id: int, plate: int):
 @app.get("/api/bambuddy/printers", dependencies=[Auth])
 async def bb_printers():
     async with Bambuddy() as bb:
-        return [{"id": p["id"], "name": p["name"], "model": p.get("model")} for p in await bb.json("GET", "/printers/") if p.get("is_active")]
+        found = [{"id": p["id"], "name": p["name"], "model": p.get("model")} for p in await bb.json("GET", "/printers/") if p.get("is_active")]
+
+        async def loaded(p: dict) -> None:
+            try:
+                status = await bb.json("GET", f"/printers/{p['id']}/status")
+            except BambuddyError:
+                status = {}
+            p["connected"], p["spools"] = bool(status.get("connected")), spools(status)
+
+        await asyncio.gather(*map(loaded, found))
+    return found
 
 
 # ---- settings ---------------------------------------------------------------
 
-PLAIN = ("auto_send", "manual_start", "handling_days", "poll_minutes", "public_url", "notify_todo", "notify_new", "notify_pack", "notify_down", "badge",
+PLAIN = ("auto_send", "manual_start", "ask_at_send", "handling_days", "poll_minutes", "public_url", "notify_todo", "notify_new", "notify_pack", "notify_down", "badge",
          "biz_name", "biz_line", "carriers", "bb_url", "frame_urls")
 
 
@@ -670,6 +732,7 @@ class Carrier(BaseModel):
 class SettingsBody(BaseModel):
     auto_send: bool | None = None
     manual_start: bool | None = None
+    ask_at_send: bool | None = None
     handling_days: int | None = Field(None, ge=0, le=60)
     poll_minutes: int | None = Field(None, ge=1, le=60)
     public_url: str | None = Field(None, max_length=300, pattern=r"^($|https?://)")

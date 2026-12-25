@@ -24,7 +24,7 @@ Farmhand only makes outgoing connections, so nothing needs opening on the firewa
 
 ## First orders
 
-1. In Products, set up what each product or variation prints: a sliced file (`.gcode.3mf`) from Bambuddy's library, the plate, and how many good pieces it yields. A product can use several parts.
+1. In Products, set up what each product or variation prints: a sliced file (`.gcode.3mf`) from Bambuddy's library, the plate, and how many good pieces it yields. A product can use several parts. For each part you choose a printer, or any of a model, and a filament from what those printers have loaded. If the filament isn't loaded, a print for any printer of a model waits for it; one for a fixed printer is held in Bambuddy until you load it and press Start. Use a separate part for each colour, because pieces of one part are interchangeable on the shelf.
 2. In To do, press Send on an order and check Bambuddy's queue.
 3. When that looks right, switch on **Send paid orders automatically**.
 
@@ -34,6 +34,7 @@ Farmhand only makes outgoing connections, so nothing needs opening on the firewa
 - **Failed prints** are never repeated by themselves. The order goes to To do, where you print what's missing or mark it as printed. A plate counts as good when Bambuddy says completed; if pieces are bad, lower the count under Parts and stock.
 - **Prints for the shelf** wait in To do until you enter how many are good.
 - **Local pickup** orders have their own list in To pack.
+- **Printer and filament for one print**: "Choose printer and filament" in To do, or Print under Parts and stock. If an order gets another filament than its part is set to, its pieces are printed for it alone and never mixed with the stock. Settings can make Farmhand ask every time.
 - **Personalised items** (any buyer option that isn't the variation) stop in To do.
 - **Virtual products**, such as e-gift cards, are ignored.
 - **Cancelled or changed in the shop**: Farmhand asks what to do with plates still queued.

@@ -72,11 +72,13 @@ CREATE TABLE IF NOT EXISTS events (
 
 # Columns added since the first version; older databases get them on start.
 ADDED = {
+    "needs": {"own": "INTEGER NOT NULL DEFAULT 0", "choice": "TEXT"},
+    "parts": {"printer_name": "TEXT"},
     "shops": {"product_run": "TEXT"},
     "products": {"stamp": "TEXT", "seen_run": "TEXT"},
     "orders": {"pickup": "INTEGER NOT NULL DEFAULT 0"},
     "batches": {"last_failed": "INTEGER NOT NULL DEFAULT 0", "reprint": "INTEGER NOT NULL DEFAULT 0",
-                "to_count": "INTEGER NOT NULL DEFAULT 0"},
+                "to_count": "INTEGER NOT NULL DEFAULT 0", "own": "INTEGER NOT NULL DEFAULT 0"},
 }
 
 _conn: sqlite3.Connection | None = None
@@ -143,6 +145,7 @@ def now() -> str:
 DEFAULTS = {
     "auto_send": False,
     "manual_start": False,
+    "ask_at_send": False,
     "handling_days": 3,
     "poll_minutes": 2,
     "bb_url": "",

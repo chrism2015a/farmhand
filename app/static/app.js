@@ -155,7 +155,7 @@ function runText(b) {
   if (b.error) bits.push(b.error); else if (lost > 0) bits.push(`${lost} didn't finish`);
   return bits.join(" · ");
 }
-const run = b => h`<div class="run"><div><b>${b.part}</b> <small>${b.per_plate} per plate${b.bb_id && S.bambuddy.url ? h` · <a href="${safeUrl(S.bambuddy.url)}/queue?batch=${b.bb_id}" target="_blank" rel="noopener">In Bambuddy</a>` : ""}</small></div>${plates(b)}<small>${runText(b)}</small></div>`;
+const run = b => h`<div class="run"><div><b>${b.part}</b> <small>${onText(b)} · ${b.per_plate} per plate${b.bb_id && S.bambuddy.url ? h` · <a href="${safeUrl(S.bambuddy.url)}/queue?batch=${b.bb_id}" target="_blank" rel="noopener">In Bambuddy</a>` : ""}</small></div>${plates(b)}<small>${runText(b)}</small></div>`;
 
 const itemRow = (o, i) => h`<div class="item">${i.image ? h`<img class="pic" src="${safeUrl(i.image)}" alt="" loading="lazy">` : ""}<span class="q">${i.qty}</span>
   <div class="${i.skip || i.digital ? "gone" : ""}">${i.name}${i.sku ? h` <small>${i.sku}</small>` : ""}
@@ -169,9 +169,9 @@ function why(o, r) {
   const box = (cls, text, buttons) => h`<div class="why ${cls}"><span>${text}</span><span class="row">${buttons}</span></div>`;
   const has = x => o.reasons.includes(x);
   if (r === "setup") return box("", "Tell Farmhand what to print for the marked items. It remembers for next time.");
-  if (r === "personalised") return box("", "The buyer added details. Check them, prepare a file if it needs its own, then send.", has("setup") ? "" : h`<button class="btn main" data-do="send">Checked, send</button>`);
-  if (r === "held" && !has("personalised") && !has("setup") && !has("unpaid")) return box("calm", "Ready to go.", h`<button class="btn main" data-do="send">Send to production</button>`);
-  if (r === "short") return box("bad", `Missing: ${o.needs.filter(x => x.short).map(x => `${x.short} × ${x.name}`).join(", ")}. ${[...new Set(o.batches.filter(b => b.error).map(b => b.error))].slice(-1)}`, h`<button class="btn main" data-do="print-missing">Print what's missing</button><button class="btn" data-do="mark-printed">They're done, mark printed</button>`);
+  if (r === "personalised") return box("", "The buyer added details. Check them, prepare a file if it needs its own, then send.", has("setup") ? "" : h`<button class="btn main" data-do="send">Checked, send</button><button class="btn" data-choose="${o.id}">Choose printer and filament</button>`);
+  if (r === "held" && !has("personalised") && !has("setup") && !has("unpaid")) return box("calm", "Ready to go.", h`<button class="btn main" data-do="send">Send to production</button>${S.ask_at_send ? "" : h`<button class="btn" data-choose="${o.id}">Choose printer and filament</button>`}`);
+  if (r === "short") return box("bad", `Missing: ${o.needs.filter(x => x.short).map(x => `${x.short} × ${x.name}`).join(", ")}. ${[...new Set(o.batches.filter(b => b.error).map(b => b.error))].slice(-1)}`, h`<button class="btn main" data-do="print-missing">Print what's missing</button><button class="btn" data-choose="${o.id}">Choose printer and filament</button><button class="btn" data-do="mark-printed">They're done, mark printed</button>`);
   if (r === "changed") return box("", h`The order was changed in the shop. It's now: ${o.change.map(c => `${c.qty} × ${c.name}`).join(", ")}.`, h`<button class="btn main" data-do="apply-change">Use the new order</button>`);
   if (r === "leftover") return box("bad", `The order was cancelled, but ${o.batches.reduce((a, b) => a + (b.state === "sending" ? b.target : b.pending), 0) || "its"} plates are still waiting to print.`, h`<button class="btn" data-left="1">Print for the shelf</button><button class="btn main" data-left="">Take out of the queue</button>`);
   if (r === "error") return box("bad", o.error, h`<button class="btn main" data-ship="${o.id}">Try again</button>`);
@@ -189,8 +189,8 @@ const list = rows => h`<div class="list">${rows}</div>`;
 const setupHint = () => !S.bambuddy.set || !S.shops.length ? empty(!S.bambuddy.set ? "Connect Bambuddy and your WooCommerce shop to start." : "Bambuddy is connected. Add your WooCommerce shop next.", h`<a class="btn main" href="#settings">Open Settings</a>`) : null;
 
 /** Stock prints that wait for someone to check them. */
-const counting = () => S.to_count.length ? h`<section style="margin-bottom:22px"><h2 style="margin-bottom:10px">Stock to count</h2>${list(S.to_count.map(c => h`<div class="order"><b>${c.part}</b>
-  <label class="row" for="good${c.id}">Good pieces <input id="good${c.id}" type="number" min="0" max="${c.to_count}" value="${c.to_count}" style="width:90px"> of ${c.to_count} printed</label>
+const counting = () => S.to_count.length ? h`<section style="margin-bottom:22px"><h2 style="margin-bottom:10px">Stock to count</h2>${list(S.to_count.map(c => h`<div class="order"><div><b>${c.part}</b>${c.own || c.colors.length ? h`<br><small>${onText(c)}</small>` : ""}</div>
+  <label class="row" for="good${c.id}">${c.own ? "Count as stock" : "Good pieces"} <input id="good${c.id}" type="number" min="0" max="${c.to_count}" value="${c.own ? 0 : c.to_count}" style="width:90px"> of ${c.own ? `${c.to_count} spare` : `${c.to_count} printed`}</label>
   <button class="btn main" data-count="${c.id}" data-of="${c.to_count}">Save count</button></div>`))}</section>` : "";
 /** Fourteen days at a glance. */
 function recent() {
@@ -216,7 +216,7 @@ const VIEWS = {
   },
   todo() {
     const held = S.orders.filter(o => o.reasons.length === 1 && o.reasons[0] === "held");
-    return h`${head("To do", "Orders that need a decision from you. Everything else moves by itself.", held.length > 1 ? h`<button class="btn main" data-sendall="${held.map(o => o.id).join()}">Send ${held.length} ready orders</button>` : "")}
+    return h`${head("To do", "Orders that need a decision from you. Everything else moves by itself.", held.length > 1 && !S.ask_at_send ? h`<button class="btn main" data-sendall="${held.map(o => o.id).join()}">Send ${held.length} ready orders</button>` : "")}
       ${counting()}${inTodo().length ? list(inTodo().map(o => orderRow(o, o.reasons.map(r => why(o, r)), h`${shopLink(o)}${o.state !== "cancelled" ? h`<button class="btn" data-aside="${o.id}">Set aside</button>` : ""}`))) : S.to_count.length ? "" : setupHint() || empty("Nothing needs a decision.")}`;
   },
   production() {
@@ -260,7 +260,7 @@ const VIEWS = {
   },
   async parts() {
     const parts = await api("/api/parts"), live = parts.filter(p => !p.archived), old = parts.filter(p => p.archived);
-    const row = p => h`<tr><td>${p.name}<br><small>${p.file_name || "No file"}${p.plate_name ? `, ${p.plate_name}` : ""} · ${p.per_plate} per plate${p.plates.good + p.plates.failed ? ` · ${p.plates.failed} of ${p.plates.good + p.plates.failed} plates failed (${Math.round(100 * p.plates.failed / (p.plates.good + p.plates.failed))}%)` : ""}</small></td><td class="n"><b>${p.on_shelf}</b></td><td class="n">${p.promised}</td><td class="n">${p.on_shelf - p.promised}</td><td class="n">${p.incoming}</td>
+    const row = p => h`<tr><td>${p.name}<br><small>${p.file_name || "No file"}${p.plate_name ? `, ${p.plate_name}` : ""} · ${p.per_plate} per plate${p.plates.good + p.plates.failed ? ` · ${p.plates.failed} of ${p.plates.good + p.plates.failed} plates failed (${Math.round(100 * p.plates.failed / (p.plates.good + p.plates.failed))}%)` : ""}<br>${onText(p)}</small></td><td class="n"><b>${p.on_shelf}</b></td><td class="n">${p.promised}</td><td class="n">${p.on_shelf - p.promised}</td><td class="n">${p.incoming}</td>
       <td>${p.missing ? h`<span class="tag bad">${p.missing} missing</span>` : p.keep_min && p.on_shelf - p.promised + p.incoming < p.keep_min ? h`<span class="tag warn">Below ${p.keep_min}</span>` : ""}</td>
       <td class="n">${p.archived ? h`<button class="btn" data-archivepart="${p.id}" data-to="">Bring back</button>` : h`<button class="btn" data-stock="${p.id}">Count</button> <button class="btn" data-restock="${p.id}">Print</button> <button class="btn" data-part="${p.id}">Edit</button>`}</td></tr>`;
     const table = rows => h`<div class="tablewrap"><table><tr><th>Part</th><th class="n">On shelf</th><th class="n">For orders</th><th class="n">Free</th><th class="n">Printing</th><th></th><th></th></tr>${rows.map(row)}</table></div>`;
@@ -279,6 +279,7 @@ const VIEWS = {
       <div class="row"><button class="btn ${s.shops.length ? "" : "main"}" data-shop="new">Add shop</button></div></section>
     <form class="panel" id="f-gen"><h2>Orders</h2>
       <label class="check"><input type="checkbox" name="auto_send" ${s.auto_send ? "checked" : ""}><span>Send paid orders automatically<small>Off: each order waits in To do until you press Send. Leave it off until your products are set up and a few orders went through.</small></span></label>
+      <label class="check"><input type="checkbox" name="ask_at_send" ${s.ask_at_send ? "checked" : ""}><span>Ask for the printer and filament whenever I send an order<small>Orders sent automatically use what their parts are set to.</small></span></label>
       <label class="check"><input type="checkbox" name="manual_start" ${s.manual_start ? "checked" : ""}><span>Start each print by hand in Bambuddy<small>Off: Bambuddy starts prints as soon as a printer is free.</small></span></label>
       <label class="f">Minutes between checks for new orders<input name="poll_minutes" type="number" min="1" max="60" value="${s.poll_minutes}" style="max-width:110px"><small>Higher is easier on the shop. After an error Farmhand waits longer by itself.</small></label>
       <label class="f">Working days to ship<input name="handling_days" type="number" min="0" max="60" value="${s.handling_days}" style="max-width:110px"><small>Sets the ship-by date of new orders. 0 for none.</small></label>
@@ -302,7 +303,7 @@ const VIEWS = {
       onSubmit($("#f-pw"), async f => keepSession((await api("/api/password", "POST", { ...Object.fromEntries(f), framed })).session), "Password changed.");
       onSubmit($("#f-gen"), f => {
         const body = { poll_minutes: Number(f.get("poll_minutes")), handling_days: Number(f.get("handling_days")), public_url: f.get("public_url").trim(), biz_name: f.get("biz_name"), biz_line: f.get("biz_line"), frame_urls: f.get("frame_urls").split(",") };
-        for (const k of ["auto_send", "manual_start", "notify_todo", "notify_new", "notify_pack", "notify_down", "badge"]) body[k] = f.has(k);
+        for (const k of ["auto_send", "ask_at_send", "manual_start", "notify_todo", "notify_new", "notify_pack", "notify_down", "badge"]) body[k] = f.has(k);
         body.carriers = f.get("carriers").split("\n").filter(l => l.trim()).map(l => { const i = l.indexOf("|"); return i < 0 ? { name: l.trim(), url: "" } : { name: l.slice(0, i).trim(), url: l.slice(i + 1).trim() }; });
         return api("/api/settings", "PUT", body);
       }, "Saved.");
@@ -380,26 +381,141 @@ async function setupDialog(id) {
   };
   draw();
 }
-/** A plate in Bambuddy's library. `back` returns to the product setup. */
-async function partDialog(part, hint, back) {
-  openDialog(h`<div class="dlg"><p>Reading Bambuddy's library…</p></div>`);
+/** A rough name, so a colour isn't told by its swatch alone. */
+const NAMED = { black: "000000", "dark grey": "4d4d4d", grey: "8c8c8c", "light grey": "c8c8c8", white: "ffffff", red: "c81e1e", "dark red": "7a1420", orange: "f07020", yellow: "f5d020", beige: "e8d8b8", brown: "7a4a28", green: "2e9e40", "dark green": "1f5030", "light green": "90d870", teal: "159090", "light blue": "78c0f0", blue: "2050d0", navy: "182850", purple: "7030a0", pink: "f080b0", magenta: "d02090", gold: "c89838" };
+const rgb = c => [0, 2, 4].map(i => parseInt(c.replace("#", "").slice(i, i + 2), 16) || 0);
+const colorName = c => {
+  if (/^#?[0-9a-f]{6}00$/i.test(c)) return "clear";
+  const a = rgb(c), far = b => { const m = (a[0] + b[0]) / 2; return (2 + m / 256) * (a[0] - b[0]) ** 2 + 4 * (a[1] - b[1]) ** 2 + (2 + (255 - m) / 256) * (a[2] - b[2]) ** 2; };
+  return Object.entries(NAMED).sort((x, y) => far(rgb(x[1])) - far(rgb(y[1])))[0][0];
+};
+const swatch = c => h`<i class="swatch" style="background:#${c.replace(/[^0-9a-f]/gi, "").slice(0, 8)}"></i>`;
+const sameColor = (a, b) => a.replace("#", "").slice(0, 6).toLowerCase() === b.replace("#", "").slice(0, 6).toLowerCase();
+const sameSpool = (a, b) => a.type.toUpperCase() === b.type.toUpperCase() && sameColor(a.color, b.color) && (!a.tray_info_idx || !b.tray_info_idx || a.tray_info_idx === b.tray_info_idx);
+
+/** Printer and filament fields, drawn from what's loaded now. Changes `v`: target_model, printer_id, printer_name, colors. */
+function picker(key, v, ctx) {
+  const choices = {};
+  const targets = () => ctx().printers.filter(p => v.printer_id ? p.id === v.printer_id : p.model === v.target_model);
+  const spoolsFor = c => {
+    const spools = [];
+    for (const p of targets()) for (const s of p.spools) {
+      if (s.type.toUpperCase() !== c.type.toUpperCase()) continue;
+      let entry = spools.find(x => sameSpool(x, s));
+      if (!entry) spools.push(entry = { ...s, places: [] });
+      entry.places.push(`${v.printer_id ? "" : `${p.name}, `}${s.where}${s.remain ? ` (${s.remain}% left)` : ""}`);
+    }
+    return spools;
+  };
+  const filament = c => {
+    // Bambuddy treats the two differently: a job for a model waits by itself, one for a fixed printer gets staged.
+    const waits = v.printer_id ? "If it isn't loaded, Bambuddy holds the print. Load it, then press Start there." : "The print waits until a printer has it loaded.";
+    const chosen = v.colors.find(x => x.slot_id === c.slot_id), list = choices[c.slot_id] = spoolsFor(c), hit = chosen ? list.findIndex(s => sameSpool(s, chosen)) : -1;
+    const own = chosen && hit < 0 && !chosen.color_name, away = chosen && hit < 0 && chosen.color_name, sliced = list.some(s => sameColor(s.color, c.color || "#ffffff"));
+    const row = (value, on, color, title, note) => h`<label class="spool"><input type="radio" name="fil_${key}_${c.slot_id}" value="${value}" ${on ? "checked" : ""}>${color && swatch(color)}<span>${title}<small>${note}</small></span></label>`;
+    return h`<fieldset data-slot="${c.slot_id}" data-type="${c.type}"><legend>${ctx().filaments.length > 1 ? `Filament ${c.slot_id}, ${c.type}` : `Filament, ${c.type}`}</legend>
+      ${row("", !chosen, c.color || "#ffffff", `As sliced, ${colorName(c.color || "#ffffff")}`, targets().some(p => p.connected) && !sliced ? "Not loaded now. Bambuddy would use the nearest colour of this material." : "Bambuddy picks the best match when it prints")}
+      ${list.map((s, i) => row(i, i === hit, s.color, `${s.brand || s.type}, ${colorName(s.color)}`, s.places.join(" · ")))}
+      ${away ? row("keep", true, chosen.color, chosen.color_name, `Not loaded now. ${waits}`) : ""}
+      <div class="row">${row("own", own, null, "Another colour", waits)}<input type="color" aria-label="Another colour" value="${(own ? chosen.color : c.color || "#ffffff").slice(0, 7)}"></div></fieldset>`;
+  };
+  return {
+    printer() {
+      const { printers, sliced } = ctx(), models = [...new Set([...printers.map(x => x.model), v.target_model].filter(Boolean))];
+      const other = m => sliced && m && m !== sliced ? `, but sliced for ${sliced}` : "";
+      return h`<label class="f">Printer<select name="target_${key}">${v.target_model || v.printer_id ? "" : h`<option value="">Choose a printer</option>`}${models.map(m => h`<option value="m:${m}" ${v.target_model === m ? "selected" : ""}>Any ${m}${other(m)}</option>`)}${printers.map(x => h`<option value="p:${x.id}" ${v.printer_id === x.id ? "selected" : ""}>${x.name}${x.connected ? "" : " (offline)"}${other(x.model)}</option>`)}</select></label>`;
+    },
+    filaments() {
+      const offline = targets().filter(p => !p.connected).map(p => p.name), all = ctx().filaments;
+      return all.length ? h`<div class="stack" style="gap:12px" data-fil="${key}">${all.map(filament)}
+        <div class="row"><small style="flex:1 1 260px">Shows what's loaded now, in the material the file was sliced for. At print time Bambuddy finds the spool itself, also if it moved to another slot.${offline.length ? ` No answer from: ${offline.join(", ")}.` : ""}</small><button class="btn" type="button" data-reread>Read printers again</button></div></div>` : "";
+    },
+    keep(form) {
+      const t = form.elements[`target_${key}`].value; v.printer_id = t.startsWith("p:") ? Number(t.slice(2)) : null; v.target_model = t.startsWith("m:") ? t.slice(2) : null;
+      v.printer_name = ctx().printers.find(p => p.id === v.printer_id)?.name || null;
+      if (!$(`[data-fil="${key}"]`, form)) return;
+      v.colors = $$(`[data-fil="${key}"] [data-slot]`, form).map(x => {
+        const slot = Number(x.dataset.slot), to = $("input[type=radio]:checked", x)?.value, old = v.colors.find(c => c.slot_id === slot);
+        if (to === "keep") return old;
+        if (to === "own") return { slot_id: slot, type: x.dataset.type, color: $("input[type=color]", x).value };
+        const s = choices[slot]?.[to];
+        return s && { slot_id: slot, type: s.type, color: s.color, tray_info_idx: s.tray_info_idx, color_name: `${s.brand || s.type}, ${colorName(s.color)}` };
+      }).filter(Boolean);
+    },
+    wire(form, redraw, reread) {
+      form.elements[`target_${key}`].addEventListener("change", () => { redraw(); $(`[name=target_${key}]`, dlg).focus(); });
+      const area = $(`[data-fil="${key}"]`, form); if (!area) return;
+      $$("input[type=color]", area).forEach(x => x.addEventListener("input", () => { $("input[value=own]", x.closest("[data-slot]")).checked = true; }));
+      $("[data-reread]", area).addEventListener("click", async e => { e.target.disabled = true; try { await reread(); } catch (x) { e.target.disabled = false; $(".err", form).textContent = x.message; } });
+    },
+  };
+}
+const targetOf = v => ({ target_model: v.target_model, printer_id: v.printer_id, printer_name: v.printer_name, colors: v.colors });
+const onText = b => h`${b.printer_id ? b.printer_name || `Printer ${b.printer_id}` : `Any ${b.target_model}`}${(b.colors || []).map(c => h` · ${swatch(c.color)}${c.color_name || `${c.type}, ${colorName(c.color)}`}`)}`;
+const filamentKey = colors => JSON.stringify(colors.map(c => [c.slot_id, c.type.toUpperCase(), c.color.replace("#", "").slice(0, 6).toLowerCase(), c.tray_info_idx || ""]).sort());
+
+/** Printer and filament for this print only. `items` are parts with a count and a text; `send` gets the choices. */
+async function chooseDialog({ title, items, extra, note, submit, send, done }) {
+  openDialog(h`<div class="dlg"><p>Reading Bambuddy's printers…</p></div>`);
+  let files, printers, plates;
+  try {
+    [files, printers, plates] = await Promise.all([api("/api/bambuddy/files"), api("/api/bambuddy/printers"),
+      Promise.all(items.map(p => p.file_id ? api(`/api/bambuddy/files/${p.file_id}/plates`).catch(() => []) : []))]);
+  } catch (e) { openDialog(h`<div class="dlg"><p class="err">${e.message}</p><footer><button class="btn" data-close>Close</button></footer></div>`); return; }
+  const rows = items.map((p, i) => {
+    const plate = plates[i].find(x => x.index === p.plate_id) || plates[i][0];
+    return { p, pick: picker(String(p.id), p, () => ({ printers, filaments: plate?.filaments || [], sliced: files.find(f => f.id === p.file_id)?.sliced_for_model })) };
+  });
+  let values = {};
+  const keep = () => { const f = $("form", dlg); rows.forEach(r => { r.pick.keep(f); r.p.fresh = !!f.elements[`fresh_${r.p.id}`]?.checked; }); $$("[data-extra] input", f).forEach(x => { values[x.name] = x.value; }); };
+  const draw = () => {
+    const scroll = dlg.scrollTop;
+    openDialog(h`<form class="dlg"><h2>${title}</h2>${extra ? h`<div data-extra>${extra(values)}</div>` : ""}
+      ${rows.map(({ p, pick }) => h`<section class="stack" style="gap:12px">${items.length > 1 || p.pieces ? h`<h3>${p.pieces ? `${p.pieces} × ` : ""}${p.name}</h3>` : ""}${pick.printer()}${pick.filaments()}<small data-note="${p.id}"></small>${p.free ? h`<label class="check" data-fresh><input type="checkbox" name="fresh_${p.id}" ${p.fresh ? "checked" : ""}><span>Print it all new, only for this order</span></label>` : ""}</section>`)}
+      <p class="err"></p><footer><button class="btn" type="button" data-close>Cancel</button><button class="btn main" type="submit">${submit}</button></footer></form>`);
+    dlg.scrollTop = scroll;
+    const f = $("form", dlg), notes = () => { keep(); rows.forEach(r => { const other = filamentKey(r.p.colors) !== filamentKey(r.p.usual_colors), box = f.elements[`fresh_${r.p.id}`]; if (box) box.closest("label").hidden = other; $(`[data-note="${r.p.id}"]`, f).textContent = note(r.p, other); }); };
+    rows.forEach(r => r.pick.wire(f, () => { keep(); draw(); }, async () => { keep(); printers = await api("/api/bambuddy/printers"); draw(); }));
+    f.addEventListener("change", notes); notes();
+    onSubmit(f, () => { keep(); return send(rows.map(r => ({ part_id: r.p.id, fresh: !!r.p.fresh, ...targetOf(r.p) })), values); }, done);
+  };
+  draw();
+}
+async function chooseForOrder(id) {
+  const o = S.orders.find(x => x.id == id) || await api(`/api/orders/${id}`), items = await api(`/api/orders/${id}/parts`), fresh = o.state === "todo";
+  if (!items.length) { await api(`/api/orders/${id}/${fresh ? "send" : "print-missing"}`, "POST"); dlg.close(); toast("Nothing to print for this order."); return refresh(true); }
+  await chooseDialog({
+    title: fresh ? `Send #${o.number}` : `Print what's missing for #${o.number}`, items, submit: fresh ? "Send to production" : "Print",
+    note: (p, other) => other ? "Another filament than usual: printed for this order only, and kept apart from the stock. Spare pieces are yours to count in or not." : p.fresh ? "Printed for this order only. Spare pieces are yours to count in or not." : p.free >= p.pieces ? "Nothing new is printed: enough is on the shelf or in the queue already." : p.free ? `${p.free} on the shelf or in the queue already ${p.free === 1 ? "is" : "are"} used first. Only the rest is printed.` : "",
+    send: choices => api(`/api/orders/${id}/${fresh ? "send" : "print-missing"}`, "POST", { choices }), done: fresh ? "Sent to production." : r => `${n(r.plates, "plate")} queued.`,
+  });
+}
+
+/** A plate in Bambuddy's library, the printer and the filament. `back` returns to the product setup. */
+async function partDialog(part, hint, back, copy) {
+  openDialog(h`<div class="dlg"><p>Reading Bambuddy's library and printers…</p></div>`);
   let files, printers;
   try { [files, printers] = await Promise.all([api("/api/bambuddy/files"), api("/api/bambuddy/printers")]); }
   catch (e) { openDialog(h`<div class="dlg"><p class="err">${e.message}</p><footer><button class="btn" data-close>Close</button></footer></div>`); if (back) $("[data-close]", dlg).addEventListener("click", ev => { ev.stopPropagation(); back(); }); return; }
   const stem = f => f.filename.replace(/(\.gcode)?\.3mf$|\.gcode$/i, "").toLowerCase();
-  const v = part ? { ...part } : { name: hint?.name || "", file_id: hint?.sku ? files.find(f => stem(f) === hint.sku.toLowerCase())?.id : null, per_plate: 1, plate_id: null, target_model: null, printer_id: null, colors: [], keep_min: 0 };
-  const suggested = !part && v.file_id; let plateList = [], filter = "";
+  const v = part || copy ? { ...(part || copy) } : { name: hint?.name || "", file_id: hint?.sku ? files.find(f => stem(f) === hint.sku.toLowerCase())?.id : null, per_plate: 1, plate_id: null, target_model: null, printer_id: null, colors: [], keep_min: 0 };
+  const suggested = !part && !copy && v.file_id; let plateList = [], filter = "";
   const loadPlates = async () => {
     plateList = v.file_id ? await api(`/api/bambuddy/files/${v.file_id}/plates`).catch(e => { toast(e.message); return []; }) : [];
     if (plateList.length && !plateList.some(x => x.index === v.plate_id)) v.plate_id = plateList[0].index;
     if (!plateList.length) v.plate_id = null;
   };
-  const keep = () => { const f = $("form", dlg); if (!f) return; const e = f.elements; v.name = e.name.value; v.per_plate = Number(e.per_plate.value) || 1; v.keep_min = Number(e.keep_min.value) || 0; const t = e.target.value; v.printer_id = t.startsWith("p:") ? Number(t.slice(2)) : null; v.target_model = t.startsWith("m:") ? t.slice(2) : null; v.colors = $$("[data-slot]", f).filter(x => $("input[type=checkbox]", x).checked).map(x => ({ slot_id: Number(x.dataset.slot), type: x.dataset.type, color: $("input[type=color]", x).value })); };
+  const pick = picker("part", v, () => ({ printers, filaments: plateList.find(x => x.index === v.plate_id)?.filaments || [], sliced: files.find(f => f.id === v.file_id)?.sliced_for_model }));
+  const keep = () => {
+    const f = $("form", dlg); if (!f) return; const e = f.elements;
+    v.name = e.name.value; v.per_plate = Number(e.per_plate.value) || 1; v.keep_min = Number(e.keep_min.value) || 0;
+    pick.keep(f);
+  };
   const draw = () => {
     const file = files.find(f => f.id === v.file_id), plate = plateList.find(x => x.index === v.plate_id);
-    const models = [...new Set(printers.map(x => x.model).filter(Boolean))];
     if (!v.printer_id && !v.target_model && file) v.target_model = file.sliced_for_model;
     const shown = files.filter(f => f.id === v.file_id || f.filename.toLowerCase().includes(filter.toLowerCase())).slice(0, 200);
+    const scroll = dlg.scrollTop;
     openDialog(h`<form class="dlg"><h2>${part ? "Edit part" : "New part"}</h2>
       <label class="f">Name<input name="name" required maxlength="120" value="${v.name}"></label>
       <div class="stack" style="gap:6px"><label class="f">Sliced file in Bambuddy${files.length > 12 ? h`<input type="search" data-filter placeholder="Filter ${files.length} files" value="${filter}">` : ""}<select name="file"><option value="">Choose a file</option>${shown.map(f => h`<option value="${f.id}" ${f.id === v.file_id ? "selected" : ""}>${f.filename}</option>`)}</select></label>
@@ -407,21 +523,27 @@ async function partDialog(part, hint, back) {
       ${plateList.length > 1 || plate?.has_thumbnail ? h`<div class="thumbs">${plateList.map(x => h`<button type="button" class="thumb" data-plate="${x.index}" aria-pressed="${x.index === v.plate_id}">${x.has_thumbnail ? h`<img data-src="/api/bambuddy/files/${v.file_id}/thumb/${x.index}" alt="">` : ""}${x.name || "Plate"} <small>(${x.index})</small></button>`)}</div>` : ""}
       ${plate ? h`<small>${[hours(plate.print_time_seconds), plate.filament_used_grams && `${plate.filament_used_grams} g`, plate.object_count && `${n(plate.object_count, "object")} on the plate`].filter(Boolean).join(" · ")}</small>` : ""}
       <div class="two"><label class="f">Good pieces per plate<input name="per_plate" type="number" min="1" max="999" required value="${v.per_plate}"></label>
-      <label class="f">Print on<select name="target">${v.target_model || v.printer_id ? "" : h`<option value="">Choose a printer</option>`}${[...new Set([...models, v.target_model].filter(Boolean))].map(m => h`<option value="m:${m}" ${v.target_model === m ? "selected" : ""}>Any ${m}</option>`)}${printers.map(x => h`<option value="p:${x.id}" ${v.printer_id === x.id ? "selected" : ""}>${x.name}</option>`)}</select></label></div>
-      ${plate?.filaments?.length ? h`<div class="stack" style="gap:8px"><div><b>Colours</b><br><small>Tick a filament to print it in another colour than the file has. The print then waits until exactly that colour is loaded.</small></div>${plate.filaments.map(c => { const o = v.colors.find(x => x.slot_id === c.slot_id); return h`<div class="row" data-slot="${c.slot_id}" data-type="${c.type}"><label class="check"><input type="checkbox" ${o ? "checked" : ""}>Filament ${c.slot_id}, ${c.type}</label><input type="color" aria-label="Colour for filament ${c.slot_id}" value="${(o?.color || c.color || "#ffffff").slice(0, 7)}"></div>`; })}</div>` : ""}
+      ${pick.printer()}</div>
+      ${pick.filaments()}
       <label class="f">Mark as low below<input name="keep_min" type="number" min="0" max="9999" value="${v.keep_min}" style="max-width:110px"><small>Free pieces, including those printing. 0 for never.</small></label>
-      <p class="err"></p><footer>${part && !part.used_by ? h`<button class="btn" type="button" data-archivepart="${part.id}" data-to="1">Archive</button>` : ""}<button class="btn" type="button" data-cancel>Cancel</button><button class="btn main" type="submit">Save part</button></footer></form>`);
+      <p class="err"></p><footer>${part && !part.used_by ? h`<button class="btn" type="button" data-archivepart="${part.id}" data-to="1">Archive</button>` : ""}${part ? h`<button class="btn" type="button" data-copy>Copy for another colour</button>` : ""}<button class="btn" type="button" data-cancel>Cancel</button><button class="btn main" type="submit">Save part</button></footer></form>`);
+    dlg.scrollTop = scroll;
     const f = $("form", dlg); loadPictures(f);
     f.elements.file.addEventListener("change", async e => { keep(); v.file_id = Number(e.target.value) || null; v.plate_id = null; v.colors = []; v.target_model = v.printer_id = null; await loadPlates(); if (plateList.length === 1 && plateList[0].object_count > 1) v.per_plate = plateList[0].object_count; draw(); });
+    pick.wire(f, () => { keep(); draw(); }, async () => { keep(); printers = await api("/api/bambuddy/printers"); draw(); });
     $("[data-filter]", f)?.addEventListener("change", e => { keep(); filter = e.target.value; draw(); });
-    f.addEventListener("click", e => { const b = e.target.closest("button"); if (b?.dataset.plate) { keep(); v.plate_id = Number(b.dataset.plate); v.colors = []; draw(); } if (b && "cancel" in b.dataset) back ? back() : dlg.close(); });
-    $$("[data-slot] input[type=color]", f).forEach(x => x.addEventListener("input", () => { $("input[type=checkbox]", x.closest("[data-slot]")).checked = true; }));
+    f.addEventListener("click", async e => {
+      const b = e.target.closest("button"); if (!b) return;
+      if (b.dataset.plate) { keep(); v.plate_id = Number(b.dataset.plate); v.colors = []; draw(); }
+      if ("cancel" in b.dataset) back ? back() : dlg.close();
+      if ("copy" in b.dataset) { keep(); partDialog(null, null, null, { ...v, id: undefined, name: `${v.name} copy`.slice(0, 120) }); }
+    });
     f.addEventListener("submit", async e => {
       e.preventDefault(); keep(); const err = $(".err", f); err.textContent = "";
       const file = files.find(x => x.id === v.file_id), plate = plateList.find(x => x.index === v.plate_id);
       if (!file) { err.textContent = "Choose a file."; return; }
-      const body = { name: v.name, file_id: file.id, file_name: file.filename, plate_id: plateList.length ? v.plate_id : null, plate_name: plateList.length > 1 ? plate?.name || `Plate ${v.plate_id}` : null, per_plate: v.per_plate, target_model: v.target_model, printer_id: v.printer_id, colors: v.colors, keep_min: v.keep_min, print_seconds: plate?.print_time_seconds || file.print_time_seconds, grams: plate?.filament_used_grams || file.filament_used_grams };
-      try { const saved = await api(part ? `/api/parts/${part.id}` : "/api/parts", part ? "PUT" : "POST", body); if (back) back(saved); else { dlg.close(); toast("Saved."); refresh(true); } } catch (x) { err.textContent = x.message; }
+      const body = { name: v.name, file_id: file.id, file_name: file.filename, plate_id: plateList.length ? v.plate_id : null, plate_name: plateList.length > 1 ? plate?.name || `Plate ${v.plate_id}` : null, per_plate: v.per_plate, target_model: v.target_model, printer_id: v.printer_id, printer_name: v.printer_name, colors: v.colors, keep_min: v.keep_min, print_seconds: plate?.print_time_seconds || file.print_time_seconds, grams: plate?.filament_used_grams || file.filament_used_grams };
+      try { const saved = await api(part ? `/api/parts/${part.id}` : "/api/parts", part ? "PUT" : "POST", body); if (back) back(saved); else { dlg.close(); toast("Saved. It applies to plates queued from now on."); refresh(true); } } catch (x) { err.textContent = x.message; }
     });
   };
   await loadPlates(); draw();
@@ -436,9 +558,12 @@ async function stockDialog(p) {
   onSubmit($("form", dlg), f => api(`/api/parts/${p.id}/stock`, "POST", { change: Number(f.get("count")) - p.on_shelf, reason: f.get("reason") }), "Count saved.");
 }
 function restockDialog(p) {
-  openDialog(h`<form class="dlg"><h2>Print ${p.name} for the shelf</h2><label class="f">Plates<input name="plates" type="number" min="1" max="99" value="1" required style="max-width:110px"><small>${n(p.per_plate, "piece")} per plate. You count the good ones in from To do afterwards${p.print_seconds ? `. ${hours(p.print_seconds)} each` : ""}</small></label>
-    <p class="err"></p><footer><button class="btn" type="button" data-close>Cancel</button><button class="btn main" type="submit">Queue in Bambuddy</button></footer></form>`);
-  onSubmit($("form", dlg), f => api(`/api/parts/${p.id}/restock`, "POST", { plates: Number(f.get("plates")) }), "Queued.");
+  return chooseDialog({
+    title: `Print ${p.name} for the shelf`, items: [{ ...p, colors: [...p.colors], usual_colors: p.colors }], submit: "Queue in Bambuddy", done: "Queued.",
+    extra: v => h`<label class="f">Plates<input name="plates" type="number" min="1" max="99" value="${v.plates || 1}" required style="max-width:110px"><small>${n(p.per_plate, "piece")} per plate${p.print_seconds ? `, ${hours(p.print_seconds)} each` : ""}. You count the good ones in from To do afterwards.</small></label>`,
+    note: (_, other) => other ? "Another filament than usual. Once counted in, these pieces are mixed with the part's other stock. For a colour you sell separately, use Edit, then Copy for another colour." : "",
+    send: ([c], v) => api(`/api/parts/${p.id}/restock`, "POST", { plates: Number(v.plates), choice: targetOf(c) }),
+  });
 }
 function shopDialog(s) {
   openDialog(h`<form class="dlg"><h2>${s ? s.name : "Add a WooCommerce shop"}</h2>
@@ -477,6 +602,7 @@ document.addEventListener("click", async e => {
     else if (d.count) await act(b, () => api(`/api/batches/${d.count}/count`, "POST", { checked: Number(d.of), good: Number($(`#good${d.count}`).value) }), "Counted in.");
     else if ("shipticked" in d) shipDialog($$("[data-tick]:checked").map(x => Number(x.value)));
     else if ("packlist" in d) { const ids = $$("[data-tick]:checked").map(x => x.value); const r = await api("/api/packlist", "POST", { ids: ids.length ? ids.map(Number) : inPack().map(o => o.id) }); open(r.url, "_blank", "noopener"); }
+    else if (d.choose || (d.do === "send" && S.ask_at_send)) await chooseForOrder(d.choose || order);
     else if (d.do) { if (await act(b, () => api(`/api/orders/${order}/${d.do}`, "POST"), { send: "Sent to production.", "mark-printed": "Marked as printed.", "print-missing": r => `${n(r.plates, "plate")} queued.`, "apply-change": "Taken over." }[d.do])) inDialog(); }
     else if (d.sendall) await act(b, async () => { for (const id of d.sendall.split(",")) await api(`/api/orders/${id}/send`, "POST"); }, "Sent to production.");
     else if ("left" in d) { if (await act(b, () => api(`/api/orders/${order}/leftover`, "POST", { keep: !!d.left }))) inDialog(); }
@@ -487,7 +613,7 @@ document.addEventListener("click", async e => {
     else if (d.dismiss) await act(b, () => api(`/api/batches/${d.dismiss}/dismiss`, "POST"));
     else if (d.part) await partDialog(d.part === "new" ? null : main.parts.find(p => p.id == d.part));
     else if (d.stock) await stockDialog(main.parts.find(p => p.id == d.stock));
-    else if (d.restock) restockDialog(main.parts.find(p => p.id == d.restock));
+    else if (d.restock) await restockDialog(main.parts.find(p => p.id == d.restock));
     else if (d.archivepart) { if (await act(b, () => api(`/api/parts/${d.archivepart}/archive`, "POST", { archived: !!d.to }))) inDialog(); }
     else if (d.shop) shopDialog(d.shop === "new" ? null : main.shops.find(s => s.id == d.shop));
     else if ("sync" in d) await act(b, () => api(`/api/sync${d.sync ? "?full=1" : ""}`, "POST"), d.sync ? "Reading all products. This can take a few minutes." : "Shops checked.");
