@@ -131,7 +131,7 @@ async function refresh(force) {
 setInterval(() => { if (S && !document.hidden) refresh(); }, 10000);
 
 // ---- pieces shared by the pages ---------------------------------------------------
-const REASON = { setup: "No print setup yet", personalised: "Personalised", held: "Waiting for you to send it", short: "Pieces are missing", changed: "Changed in the shop", leftover: "Cancelled, plates still queued", error: "Shipping didn't go through", unpaid: "Not paid any more" };
+const REASON = { setup: "No print setup yet", file: "Print file to slice", personalised: "Personalised", held: "Waiting for you to send it", short: "Pieces are missing", changed: "Changed in the shop", leftover: "Cancelled, plates still queued", error: "Shipping didn't go through", unpaid: "Not paid any more" };
 
 function plates(b) {
   const total = Math.max(b.target, b.credited + b.pending + b.printing), cells = Math.min(b.per_plate, 16), cols = Math.ceil(Math.sqrt(cells));
@@ -157,20 +157,31 @@ function runText(b) {
 }
 const run = b => h`<div class="run"><div><b>${b.part}</b> <small>${onText(b)} · ${b.per_plate} per plate${b.bb_id && S.bambuddy.url ? h` · <a href="${safeUrl(S.bambuddy.url)}/queue?batch=${b.bb_id}" target="_blank" rel="noopener">In Bambuddy</a>` : ""}</small></div>${plates(b)}<small>${runText(b)}</small></div>`;
 
-const itemRow = (o, i) => h`<div class="item">${i.image ? h`<img class="pic" src="${safeUrl(i.image)}" alt="" loading="lazy">` : ""}<span class="q">${i.qty}</span>
+/** The one-off print file of a made-to-order item, while its order is in To do. */
+function fileText(o, i) {
+  const f = i.file; if (!f || o.state !== "todo" || i.skip) return "";
+  const pick = h`<button class="btn link" data-pickfile="${i.id}">${f.state === "ready" ? "Use another file" : "Choose a sliced file"}</button>`;
+  if (f.state === "fetch") return h`<p><small>${f.error ? h`<span class="err">The print file didn't come through. ${f.error}</span>` : "Fetching its print file from the shop"}</small></p>${f.error ? h`<button class="btn" data-retryfile="${i.id}">Try again</button>` : ""}`;
+  if (f.state === "slice") return h`<p><small>To slice: <b>${f.source_name}</b>${f.error ? h`<br><span class="err">${f.error}</span>` : ""}</small></p>${pick}`;
+  return h`<p><small>Prints from ${f.file_name}${f.print_seconds ? `, ${hours(f.print_seconds)}` : ""}${f.target_model ? `, for ${f.target_model}` : ""}</small></p>
+    ${f.mode === "colour" && f.filaments === 1 ? h`<p><span class="tag bad">Only one filament</span> <small>A colour lithophane needs cyan, magenta, yellow and white. Check the filaments and slice it again.</small></p>` : ""}${pick}`;
+}
+const itemRow = (o, i) => h`<div class="item">${i.file?.preview || i.image ? h`<img class="pic" src="${safeUrl(i.file?.preview || i.image)}" alt="" loading="lazy">` : ""}<span class="q">${i.qty}</span>
   <div class="${i.skip || i.digital ? "gone" : ""}">${i.name}${i.sku ? h` <small>${i.sku}</small>` : ""}
-  ${i.options.map(x => h`<span class="opt">${x.name}: ${x.value}</span>`)}
+  ${i.options.map(x => h`<span class="opt">${x.name}: ${x.value}</span>`)}${fileText(o, i)}
   ${i.digital ? h`<small> Nothing to post</small>` : i.skip ? h`<small> Not printed for this order</small>` : i.mode === "none" ? h`<small> Not printed</small>` : ""}
-  ${o.state === "todo" && !i.digital ? h`<div class="row">${!i.mode && !i.skip && i.product_id ? h`<button class="btn" data-setup="${i.product_id}">Set up product</button>` : ""}
-    ${!i.mode && !i.product_id && !i.skip ? h`<small>This item isn't a product in the shop any more.</small>` : ""}
+  ${o.state === "todo" && !i.digital ? h`<div class="row">${!i.mode && !i.file && !i.skip && i.product_id ? h`<button class="btn" data-setup="${i.product_id}">Set up product</button>` : ""}
+    ${!i.mode && !i.file && !i.product_id && !i.skip ? h`<small>This item isn't a product in the shop any more.</small>` : ""}
     <button class="btn link" data-skip="${i.id}" data-to="${i.skip ? "" : 1}">${i.skip ? "Print it after all" : "Don't print for this order"}</button></div>` : ""}</div></div>`;
 
 function why(o, r) {
   const box = (cls, text, buttons) => h`<div class="why ${cls}"><span>${text}</span><span class="row">${buttons}</span></div>`;
   const has = x => o.reasons.includes(x);
   if (r === "setup") return box("", "Tell Farmhand what to print for the marked items. It remembers for next time.");
-  if (r === "personalised") return box("", "The buyer added details. Check them, prepare a file if it needs its own, then send.", has("setup") ? "" : h`<button class="btn main" data-do="send">Checked, send</button><button class="btn" data-choose="${o.id}">Choose printer and filament</button>`);
-  if (r === "held" && !has("personalised") && !has("setup") && !has("unpaid")) return box("calm", "Ready to go.", h`<button class="btn main" data-do="send">Send to production</button>${S.ask_at_send ? "" : h`<button class="btn" data-choose="${o.id}">Choose printer and filament</button>`}`);
+  if (r === "file") return box("", o.items.some(i => !i.skip && i.file?.state === "slice") ? "Slice the file in Bambuddy, in the Lithophanes folder. Farmhand finds the result by itself, usually within a minute." : "Farmhand is getting the print file ready.", S.bambuddy.url ? h`<a class="btn" href="${safeUrl(S.bambuddy.url)}/files" target="_blank" rel="noopener">Open Bambuddy's files</a>` : "");
+  if (r === "personalised" && has("file")) return "";
+  if (r === "personalised") return box("", o.items.every(i => i.file || !i.options.length) ? "The print file is ready. Check it, then send." : "The buyer added details. Check them, prepare a file if it needs its own, then send.", has("setup") ? "" : h`<button class="btn main" data-do="send">Checked, send</button><button class="btn" data-choose="${o.id}">Choose printer and filament</button>`);
+  if (r === "held" && !has("personalised") && !has("setup") && !has("file") && !has("unpaid")) return box("calm", "Ready to go.", h`<button class="btn main" data-do="send">Send to production</button>${S.ask_at_send ? "" : h`<button class="btn" data-choose="${o.id}">Choose printer and filament</button>`}`);
   if (r === "short") return box("bad", `Missing: ${o.needs.filter(x => x.short).map(x => `${x.short} × ${x.name}`).join(", ")}. ${[...new Set(o.batches.filter(b => b.error).map(b => b.error))].slice(-1)}`, h`<button class="btn main" data-do="print-missing">Print what's missing</button><button class="btn" data-choose="${o.id}">Choose printer and filament</button><button class="btn" data-do="mark-printed">They're done, mark printed</button>`);
   if (r === "changed") return box("", h`The order was changed in the shop. It's now: ${o.change.map(c => `${c.qty} × ${c.name}`).join(", ")}.`, h`<button class="btn main" data-do="apply-change">Use the new order</button>`);
   if (r === "leftover") return box("bad", `The order was cancelled, but ${o.batches.reduce((a, b) => a + (b.state === "sending" ? b.target : b.pending), 0) || "its"} plates are still waiting to print.`, h`<button class="btn" data-left="1">Print for the shelf</button><button class="btn main" data-left="">Take out of the queue</button>`);
@@ -255,8 +266,8 @@ const VIEWS = {
       <div class="row" style="margin-bottom:14px"><input class="search" type="search" data-search placeholder="Name, variation or SKU" aria-label="Search" value="${listState.q}">
       <select data-set="show" aria-label="Show" style="width:auto">${[["all", "All products"], ["unset", `Without a setup (${S.unset})`], ["removed", "Removed from the shop"]].map(([v, t]) => h`<option value="${v}" ${v === listState.show ? "selected" : ""}>${t}</option>`)}</select></div>
       ${d.products.length ? h`<div class="tablewrap"><table><tr><th>Product</th><th>Shop</th><th>Prints</th><th></th></tr>${d.products.map(p => h`<tr><td><div class="item">${p.image ? h`<img class="pic" src="${safeUrl(p.image)}" alt="" loading="lazy">` : ""}<div>${p.name}${p.variant ? h`, <b>${p.variant}</b>` : ""}<br><small>${p.sku}</small></div></div></td>
-        <td>${p.shop}</td><td>${p.digital ? h`<span class="tag">Nothing to post</span>` : p.mode === "none" ? h`<span class="tag">Not printed</span>` : p.mode ? p.parts.map(x => h`<div>${x.qty} × ${x.name}</div>`) : h`<span class="tag warn">No setup</span>`}</td>
-        <td class="n">${p.digital ? "" : h`<button class="btn" data-setup="${p.id}">${p.mode ? "Change" : "Set up"}</button>`}</td></tr>`)}</table></div>${d.more ? h`<p class="lead">Showing the first 50. Search to narrow it down.</p>` : ""}` : setupHint() || empty(listState.q || listState.show !== "all" ? "Nothing matches." : "Products appear here after the first contact with your shop.")}`, ready: searchable };
+        <td>${p.shop}</td><td>${p.digital ? h`<span class="tag">Nothing to post</span>` : p.mode === "none" ? h`<span class="tag">Not printed</span>` : p.mode ? p.parts.map(x => h`<div>${x.qty} × ${x.name}</div>`) : p.own_files ? h`<span class="tag">Own file per order</span>` : h`<span class="tag warn">No setup</span>`}</td>
+        <td class="n">${p.digital || p.own_files && !p.mode ? "" : h`<button class="btn" data-setup="${p.id}">${p.mode ? "Change" : "Set up"}</button>`}</td></tr>`)}</table></div>${d.more ? h`<p class="lead">Showing the first 50. Search to narrow it down.</p>` : ""}` : setupHint() || empty(listState.q || listState.show !== "all" ? "Nothing matches." : "Products appear here after the first contact with your shop.")}`, ready: searchable };
   },
   async parts() {
     const parts = await api("/api/parts"), live = parts.filter(p => !p.archived), old = parts.filter(p => p.archived);
@@ -272,7 +283,7 @@ const VIEWS = {
     return { body: h`${head("Settings")}
     <form class="panel" id="f-bb"><h2>Bambuddy</h2>
       <label class="f">Address<input name="url" required value="${s.bb_url}" placeholder="http://192.168.1.20:8000"></label>
-      <label class="f">API key<input name="key" type="password" autocomplete="off" placeholder="${s.bb_key_set ? "Saved. Leave empty to keep it." : "bb_…"}"><small>In Bambuddy: Settings, API Keys. It needs Read status and Queue, plus Send notifications if you want messages.</small></label>
+      <label class="f">API key<input name="key" type="password" autocomplete="off" placeholder="${s.bb_key_set ? "Saved. Leave empty to keep it." : "bb_…"}"><small>In Bambuddy: Settings, API Keys. It needs Read status and Queue, plus Send notifications if you want messages, and Manage library for lithophanes made to order.</small></label>
       <p class="err">${S.bambuddy.error}</p><div class="row"><button class="btn main" type="submit">Save and test</button></div></form>
     <section class="panel"><h2>WooCommerce shops</h2>
       ${s.shops.map(x => h`<div class="row" style="justify-content:space-between"><div><b>${x.name}</b> ${x.enabled ? "" : h`<span class="tag">Off</span>`}<br><small>${x.url}${x.last_ok ? ` · last contact ${stamp(x.last_ok)}` : ""}</small>${x.load.requests ? h`<br><small>Last hour: ${n(x.load.requests, "request")}, answered in ${x.load.average} s on average, ${x.load.slowest} s at most</small>` : ""}${x.last_error ? h`<p class="err">${x.last_error}</p>` : ""}</div><button class="btn" data-shop="${x.id}">Edit</button></div>`)}
@@ -578,6 +589,17 @@ function shopDialog(s) {
   onSubmit(f, d => api(s ? `/api/shops/${s.id}` : "/api/shops", s ? "PUT" : "POST", { name: d.get("name"), url: d.get("url"), ck: d.get("ck").trim(), cs: d.get("cs").trim(), import_statuses: d.get("import_statuses").split(","), done_status: d.get("done_status"), enabled: s ? d.has("enabled") : true }), s ? "Saved." : "Connected. Products and orders are coming in.");
   $("[data-delshop]", f)?.addEventListener("click", () => confirmDialog(`Remove ${s.name}?`, "Its products, setups and order history are deleted from Farmhand. Nothing changes in the shop.", "Remove shop", () => api(`/api/shops/${s.id}`, "DELETE"), "Shop removed."));
 }
+/** For a file sliced outside Bambuddy: nothing there says which order it belongs to. */
+async function pickFileDialog(id) {
+  openDialog(h`<div class="dlg"><p>Reading Bambuddy's library…</p></div>`);
+  let files;
+  try { files = (await api("/api/bambuddy/files")).sort((a, b) => b.id - a.id).slice(0, 200); }
+  catch (e) { openDialog(h`<div class="dlg"><p class="err">${e.message}</p><footer><button class="btn" data-close>Close</button></footer></div>`); return; }
+  openDialog(h`<form class="dlg"><h2>Choose the sliced file</h2><p>Only needed if you sliced it outside Bambuddy and uploaded the result.</p>
+    <label class="f">Sliced file in Bambuddy, newest first<select name="file" required><option value="">Choose a file</option>${files.map(f => h`<option value="${f.id}">${f.filename}</option>`)}</select></label>
+    <p class="err"></p><footer><button class="btn" type="button" data-close>Cancel</button><button class="btn main" type="submit">Use this file</button></footer></form>`);
+  onSubmit($("form", dlg), f => api(`/api/items/${id}/file`, "POST", { file_id: Number(f.get("file")) }), "The order prints from this file.");
+}
 function confirmDialog(title, text, yes, fn, done) {
   openDialog(h`<form class="dlg"><h2>${title}</h2><p>${text}</p><p class="err"></p><footer><button class="btn" type="button" data-close>Cancel</button><button class="btn main" type="submit">${yes}</button></footer></form>`);
   onSubmit($("form", dlg), fn, done);
@@ -607,6 +629,8 @@ document.addEventListener("click", async e => {
     else if (d.sendall) await act(b, async () => { for (const id of d.sendall.split(",")) await api(`/api/orders/${id}/send`, "POST"); }, "Sent to production.");
     else if ("left" in d) { if (await act(b, () => api(`/api/orders/${order}/leftover`, "POST", { keep: !!d.left }))) inDialog(); }
     else if (d.skip) { if (await act(b, () => api(`/api/items/${d.skip}/skip`, "POST", { skip: !!d.to }))) inDialog(); }
+    else if (d.pickfile) await pickFileDialog(d.pickfile);
+    else if (d.retryfile) await act(b, () => api(`/api/items/${d.retryfile}/file/retry`, "POST"), "The print file is in Bambuddy.");
     else if (d.setup) await setupDialog(d.setup);
     else if (d.aside) confirmDialog("Set this order aside?", "Farmhand stops working on it. The shop and the buyer aren't told. You can bring it back from Shipped.", "Set aside", () => api(`/api/orders/${d.aside}/set-aside`, "POST"), "Set aside.");
     else if (d.back) { if (await act(b, () => api(`/api/orders/${d.back}/bring-back`, "POST"), "Brought back.")) inDialog(); }

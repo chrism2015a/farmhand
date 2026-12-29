@@ -16,7 +16,7 @@ from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
-from . import db, engine, security, woo, worker
+from . import db, designs, engine, security, woo, worker
 from .bambuddy import Bambuddy, BambuddyError, spools
 from .woo import Woo, WooError, clean_url
 
@@ -38,7 +38,8 @@ async def lifespan(_: FastAPI):
     if not security.has_password():
         log.warning("First start. Open Farmhand and set a password with this setup code: %s", security.setup_code())
     tasks = [] if os.environ.get("FARMHAND_NO_WORKER") else [
-        asyncio.create_task(worker.shops_loop()), asyncio.create_task(worker.bambuddy_loop())
+        asyncio.create_task(worker.shops_loop()), asyncio.create_task(worker.bambuddy_loop()),
+        asyncio.create_task(worker.files_loop()),
     ]
     yield
     for t in tasks:
@@ -74,6 +75,7 @@ async def headers(request: Request, call_next):
 
 @app.exception_handler(WooError)
 @app.exception_handler(BambuddyError)
+@app.exception_handler(designs.DesignError)
 async def upstream(_: Request, e: Exception):
     return JSONResponse({"detail": str(e)}, 502)
 
@@ -169,6 +171,12 @@ def _on(spec: str) -> dict:
     return {k: s.get(k) for k in ("target_model", "printer_id", "printer_name", "colors")}
 
 
+def _file_view(order_id: int, line_id: int) -> dict | None:
+    """Where the one-off print file of an order line has got to."""
+    return db.one("""SELECT d.state, d.error, d.mode, d.preview, d.source_name, d.filaments, p.file_name, p.target_model, p.printer_id, p.print_seconds
+                     FROM designs d LEFT JOIN parts p ON p.id=d.part_id WHERE d.order_id=? AND d.line_id=?""", order_id, line_id)
+
+
 def order_view(o: dict, reasons: list[str], short: dict[int, int], full: bool = False) -> dict:
     shop = db.one("SELECT name, url FROM shops WHERE id=?", o["shop_id"])
     out = {k: o[k] for k in (
@@ -179,6 +187,7 @@ def order_view(o: dict, reasons: list[str], short: dict[int, int], full: bool = 
         "items": [{
             "id": i["id"], "product_id": i["product_id"], "name": i["name"], "sku": i["sku"], "qty": i["qty"], "image": i["image"],
             "options": json.loads(i["options"]), "skip": i["skip"], "digital": i["digital"], "mode": i["mode"],
+            "file": _file_view(o["id"], i["line_id"]) if i["file_state"] else None,
         } for i in engine.items_of(o["id"]) if i["qty"]],
         "needs": [{**n, "short": short.get(n["part_id"], 0)} for n in db.rows(
             "SELECT n.part_id, n.qty, n.allocated, n.own, p.name FROM needs n JOIN parts p ON p.id=n.part_id WHERE order_id=? ORDER BY p.name", o["id"])],
@@ -213,7 +222,7 @@ async def state():
         "to_count": [{**{k: v for k, v in c.items() if k != "spec"}, **_on(c["spec"])} for c in engine.to_count()],
         "ask_at_send": db.get("ask_at_send"),
         "stats": engine.stats(),
-        "unset": db.val("SELECT COUNT(*) FROM products WHERE mode IS NULL AND removed=0 AND digital=0"),
+        "unset": db.val("SELECT COUNT(*) FROM products WHERE mode IS NULL AND removed=0 AND digital=0 AND own_files=0"),
     }
 
 
@@ -296,6 +305,14 @@ async def order_parts(order_id: int):
 async def send(order_id: int, body: Choices | None = None):
     choices = body.clean() if body else []
     o = _order(order_id, "todo")
+    if "file" in engine.blockers(o):
+        raise HTTPException(409, "Its print file isn't sliced yet.")
+    # A part of the usual kind can't be saved without a printer. A one-off file can lack one.
+    chosen = {c["part_id"] for c in choices}
+    for part_id in engine.wanted(order_id):
+        p = _part(part_id)
+        if p["one_off"] and part_id not in chosen and not p["target_model"] and not p["printer_id"]:
+            raise HTTPException(409, "Use “Choose printer and filament”: Bambuddy doesn't know which printer this file was sliced for.")
     db.run("UPDATE orders SET approved=1 WHERE id=?", order_id)
     if not engine.release(order_id, choices):
         left = engine.blockers({**o, "approved": 1})
@@ -317,6 +334,38 @@ async def skip_item(item_id: int, body: Skip):
     db.run("UPDATE items SET skip=? WHERE id=?", int(body.skip), item_id)
     engine.release(item["order_id"])
     worker.kick()
+    return {"ok": True}
+
+
+def _design_item(item_id: int) -> dict:
+    item = db.one("SELECT i.* FROM items i JOIN designs d ON d.order_id=i.order_id AND d.line_id=i.line_id WHERE i.id=?", item_id)
+    if not item:
+        raise HTTPException(404, "This item has no print file of its own.")
+    _order(item["order_id"], "todo")
+    return item
+
+
+class DesignFile(BaseModel):
+    file_id: int
+
+
+@app.post("/api/items/{item_id}/file", dependencies=[Auth])
+async def choose_design_file(item_id: int, body: DesignFile):
+    """For a file that was sliced elsewhere, so nothing links it to the order."""
+    item = _design_item(item_id)
+    async with Bambuddy() as bb:
+        await designs.attach(bb, item["order_id"], item["line_id"], body.file_id, picked=True)
+    return {"ok": True}
+
+
+@app.post("/api/items/{item_id}/file/retry", dependencies=[Auth])
+async def retry_design_file(item_id: int):
+    item = _design_item(item_id)
+    db.run("UPDATE designs SET next_try=0 WHERE order_id=? AND line_id=?", item["order_id"], item["line_id"])
+    await designs.sync()
+    d = db.one("SELECT state, error FROM designs WHERE order_id=? AND line_id=?", item["order_id"], item["line_id"])
+    if d["state"] == "fetch" and d["error"]:
+        raise HTTPException(502, d["error"])
     return {"ok": True}
 
 
@@ -477,7 +526,7 @@ def _part_view(p: dict, short_by_part: dict[int, int] | None = None) -> dict:
 @app.get("/api/products", dependencies=[Auth])
 async def products(q: str = "", show: str = "all", offset: int = 0):
     where = {
-        "all": "p.removed=0", "unset": "p.removed=0 AND p.mode IS NULL AND p.digital=0", "removed": "p.removed=1",
+        "all": "p.removed=0", "unset": "p.removed=0 AND p.mode IS NULL AND p.digital=0 AND p.own_files=0", "removed": "p.removed=1",
     }.get(show, "p.removed=0")
     like = f"%{q.strip()}%"
     found = db.rows(
@@ -547,7 +596,7 @@ async def parts():
     for by_part in engine.shortages().values():
         for pid, n in by_part.items():
             missing[pid] = missing.get(pid, 0) + n
-    return [_part_view(p, missing) for p in db.rows("SELECT * FROM parts ORDER BY archived, name COLLATE NOCASE")]
+    return [_part_view(p, missing) for p in db.rows("SELECT * FROM parts WHERE one_off=0 ORDER BY archived, name COLLATE NOCASE")]
 
 
 class PartBody(Target):

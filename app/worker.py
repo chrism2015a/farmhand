@@ -7,7 +7,7 @@ import secrets
 import time
 from datetime import datetime, timedelta, timezone
 
-from . import db, engine
+from . import db, designs, engine
 from .bambuddy import Bambuddy, BambuddyError
 from .woo import Woo, WooError
 
@@ -19,6 +19,7 @@ _bb_lock = asyncio.Lock()
 _ship_lock = asyncio.Lock()
 _shop_locks: dict[int, asyncio.Lock] = {}
 _kick = asyncio.Event()
+_kick_files = asyncio.Event()
 _failures: dict[int, int] = {}  # failed syncs in a row, per shop
 _products_checked: dict[int, float] = {}
 
@@ -26,6 +27,7 @@ _products_checked: dict[int, float] = {}
 def kick() -> None:
     """Run the Bambuddy sync now instead of at the next tick."""
     _kick.set()
+    _kick_files.set()
 
 
 def install_id() -> str:
@@ -407,6 +409,21 @@ async def shops_loop() -> None:
                 due[s["id"]] = time.time() + 60 * wait_minutes(s["id"])
                 kick()
         await asyncio.sleep(5)
+
+
+async def files_loop() -> None:
+    """Print files that come with orders. Apart from the queue, because fetching
+    one can take a while."""
+    while True:
+        _kick_files.clear()
+        try:
+            await designs.sync()
+        except Exception:
+            log.exception("print file tick failed")
+        try:
+            await asyncio.wait_for(_kick_files.wait(), 15)
+        except asyncio.TimeoutError:
+            pass
 
 
 async def bambuddy_loop() -> None:
