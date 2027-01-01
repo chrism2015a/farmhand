@@ -65,7 +65,7 @@ function onSubmit(form, fn, done) {
 
 // ---- shell --------------------------------------------------------------------
 let S = null, view = { name: "board" }, listState = { q: "", show: "all", archived: 0, days: 90 };
-const PAGES = [["board", "Board"], ["todo", "To do"], ["production", "In production"], ["pack", "To pack"], ["shipped", "Shipped"], ["products", "Products"], ["parts", "Parts and stock"], ["settings", "Settings"]];
+const PAGES = [["board", "Board"], ["todo", "To do"], ["production", "In production"], ["pack", "To pack"], ["shipped", "Shipped"], ["products", "Products"], ["parts", "Parts and stock"], ["filament", "Filament"], ["settings", "Settings"]];
 const today = () => new Date().toLocaleDateString("en-CA");
 const late = o => o.ship_by && o.ship_by < today() && !["shipped", "cancelled"].includes(o.state);
 const inTodo = () => S.orders.filter(o => o.reasons.length);
@@ -98,7 +98,7 @@ function nav() {
   const counts = { todo: inTodo().length + S.to_count.length, production: inProduction().length, pack: inPack().length, products: S.unset };
   $("nav").innerHTML = put(h`<div class="brand"><img src="/static/icon.svg" alt="">Farmhand</div>
     ${PAGES.map(([k, label]) => h`<a href="#${k}" ${view.name === k ? h`aria-current="page"` : ""}>${label}${counts[k] ? h`<b class="${k === "todo" ? "hot" : ""}">${counts[k]}</b>` : ""}</a>`)}
-    <div class="links">${link("Bambuddy", S.bambuddy.set, S.bambuddy.error, S.bambuddy.ok)}${S.shops.map(s => link(s.name, s.enabled, s.last_error, s.last_ok))}</div>`);
+    <div class="links">${link("Bambuddy", S.bambuddy.set, S.bambuddy.error, S.bambuddy.ok)}${S.filaman.set ? link("FilaMan", true, S.filaman.error, S.filaman.ok) : ""}${S.shops.map(s => link(s.name, s.enabled, s.last_error, s.last_ok))}</div>`);
   document.title = counts.todo ? `(${counts.todo}) Farmhand` : "Farmhand";
 }
 const link = (name, on, error, ok) => h`<div title="${error || (ok ? "Last contact " + stamp(ok) : "")}"><span class="dot ${!on ? "" : error ? "bad" : ok ? "ok" : ""}"></span><span>${name}<br>${!on ? "Off" : error ? "Not reachable" : ok ? "Connected" : "Connecting"}</span></div>`;
@@ -119,7 +119,7 @@ async function refresh(force) {
     if (mine !== turn || !$("#main")) return;
     S = state; nav();
     // Don't pull a page out from under someone who is typing in it.
-    if (!force && (["settings", "products", "parts", "shipped"].includes(view.name) || $("#main").contains(document.activeElement) && document.activeElement.matches("input,select"))) return;
+    if (!force && (["settings", "products", "parts", "shipped", "filament"].includes(view.name) || $("#main").contains(document.activeElement) && document.activeElement.matches("input,select"))) return;
     const ticked = new Set($$("[data-tick]:checked").map(x => x.value));
     const page = await VIEWS[view.name]();
     if (mine !== turn) return;
@@ -131,7 +131,7 @@ async function refresh(force) {
 setInterval(() => { if (S && !document.hidden) refresh(); }, 10000);
 
 // ---- pieces shared by the pages ---------------------------------------------------
-const REASON = { setup: "No print setup yet", personalised: "Personalised", held: "Waiting for you to send it", short: "Pieces are missing", changed: "Changed in the shop", leftover: "Cancelled, plates still queued", error: "Shipping didn't go through", unpaid: "Not paid any more" };
+const REASON = { setup: "No print setup yet", file: "Print file to slice", personalised: "Personalised", held: "Waiting for you to send it", short: "Pieces are missing", changed: "Changed in the shop", leftover: "Cancelled, plates still queued", error: "Shipping didn't go through", unpaid: "Not paid any more" };
 
 function plates(b) {
   const total = Math.max(b.target, b.credited + b.pending + b.printing), cells = Math.min(b.per_plate, 16), cols = Math.ceil(Math.sqrt(cells));
@@ -157,20 +157,31 @@ function runText(b) {
 }
 const run = b => h`<div class="run"><div><b>${b.part}</b> <small>${onText(b)} · ${b.per_plate} per plate${b.bb_id && S.bambuddy.url ? h` · <a href="${safeUrl(S.bambuddy.url)}/queue?batch=${b.bb_id}" target="_blank" rel="noopener">In Bambuddy</a>` : ""}</small></div>${plates(b)}<small>${runText(b)}</small></div>`;
 
-const itemRow = (o, i) => h`<div class="item">${i.image ? h`<img class="pic" src="${safeUrl(i.image)}" alt="" loading="lazy">` : ""}<span class="q">${i.qty}</span>
+/** The one-off print file of a made-to-order item, while its order is in To do. */
+function fileText(o, i) {
+  const f = i.file; if (!f || o.state !== "todo" || i.skip) return "";
+  const pick = h`<button class="btn link" data-pickfile="${i.id}">${f.state === "ready" ? "Use another file" : "Choose a sliced file"}</button>`;
+  if (f.state === "fetch") return h`<p><small>${f.error ? h`<span class="err">The print file didn't come through. ${f.error}</span>` : "Fetching its print file from the shop"}</small></p>${f.error ? h`<button class="btn" data-retryfile="${i.id}">Try again</button>` : ""}`;
+  if (f.state === "slice") return h`<p><small>To slice: <b>${f.source_name}</b>${f.error ? h`<br><span class="err">${f.error}</span>` : ""}</small></p>${pick}`;
+  return h`<p><small>Prints from ${f.file_name}${f.print_seconds ? `, ${hours(f.print_seconds)}` : ""}${f.target_model ? `, for ${f.target_model}` : ""}</small></p>
+    ${f.mode === "colour" && f.filaments === 1 ? h`<p><span class="tag bad">Only one filament</span> <small>A colour lithophane needs cyan, magenta, yellow and white. Check the filaments and slice it again.</small></p>` : ""}${pick}`;
+}
+const itemRow = (o, i) => h`<div class="item">${i.file?.preview || i.image ? h`<img class="pic" src="${safeUrl(i.file?.preview || i.image)}" alt="" loading="lazy">` : ""}<span class="q">${i.qty}</span>
   <div class="${i.skip || i.digital ? "gone" : ""}">${i.name}${i.sku ? h` <small>${i.sku}</small>` : ""}
-  ${i.options.map(x => h`<span class="opt">${x.name}: ${x.value}</span>`)}
+  ${i.options.map(x => h`<span class="opt">${x.name}: ${x.value}</span>`)}${fileText(o, i)}
   ${i.digital ? h`<small> Nothing to post</small>` : i.skip ? h`<small> Not printed for this order</small>` : i.mode === "none" ? h`<small> Not printed</small>` : ""}
-  ${o.state === "todo" && !i.digital ? h`<div class="row">${!i.mode && !i.skip && i.product_id ? h`<button class="btn" data-setup="${i.product_id}">Set up product</button>` : ""}
-    ${!i.mode && !i.product_id && !i.skip ? h`<small>This item isn't a product in the shop any more.</small>` : ""}
+  ${o.state === "todo" && !i.digital ? h`<div class="row">${!i.mode && !i.file && !i.skip && i.product_id ? h`<button class="btn" data-setup="${i.product_id}">Set up product</button>` : ""}
+    ${!i.mode && !i.file && !i.product_id && !i.skip ? h`<small>This item isn't a product in the shop any more.</small>` : ""}
     <button class="btn link" data-skip="${i.id}" data-to="${i.skip ? "" : 1}">${i.skip ? "Print it after all" : "Don't print for this order"}</button></div>` : ""}</div></div>`;
 
 function why(o, r) {
   const box = (cls, text, buttons) => h`<div class="why ${cls}"><span>${text}</span><span class="row">${buttons}</span></div>`;
   const has = x => o.reasons.includes(x);
   if (r === "setup") return box("", "Tell Farmhand what to print for the marked items. It remembers for next time.");
-  if (r === "personalised") return box("", "The buyer added details. Check them, prepare a file if it needs its own, then send.", has("setup") ? "" : h`<button class="btn main" data-do="send">Checked, send</button><button class="btn" data-choose="${o.id}">Choose printer and filament</button>`);
-  if (r === "held" && !has("personalised") && !has("setup") && !has("unpaid")) return box("calm", "Ready to go.", h`<button class="btn main" data-do="send">Send to production</button>${S.ask_at_send ? "" : h`<button class="btn" data-choose="${o.id}">Choose printer and filament</button>`}`);
+  if (r === "file") return box("", o.items.some(i => !i.skip && i.file?.state === "slice") ? "Slice the file in Bambuddy, in the Lithophanes folder. Farmhand finds the result by itself, usually within a minute." : "Farmhand is getting the print file ready.", S.bambuddy.url ? h`<a class="btn" href="${safeUrl(S.bambuddy.url)}/files" target="_blank" rel="noopener">Open Bambuddy's files</a>` : "");
+  if (r === "personalised" && has("file")) return "";
+  if (r === "personalised") return box("", o.items.every(i => i.file || !i.options.length) ? "The print file is ready. Check it, then send." : "The buyer added details. Check them, prepare a file if it needs its own, then send.", has("setup") ? "" : h`<button class="btn main" data-do="send">Checked, send</button><button class="btn" data-choose="${o.id}">Choose printer and filament</button>`);
+  if (r === "held" && !has("personalised") && !has("setup") && !has("file") && !has("unpaid")) return box("calm", "Ready to go.", h`<button class="btn main" data-do="send">Send to production</button>${S.ask_at_send ? "" : h`<button class="btn" data-choose="${o.id}">Choose printer and filament</button>`}`);
   if (r === "short") return box("bad", `Missing: ${o.needs.filter(x => x.short).map(x => `${x.short} × ${x.name}`).join(", ")}. ${[...new Set(o.batches.filter(b => b.error).map(b => b.error))].slice(-1)}`, h`<button class="btn main" data-do="print-missing">Print what's missing</button><button class="btn" data-choose="${o.id}">Choose printer and filament</button><button class="btn" data-do="mark-printed">They're done, mark printed</button>`);
   if (r === "changed") return box("", h`The order was changed in the shop. It's now: ${o.change.map(c => `${c.qty} × ${c.name}`).join(", ")}.`, h`<button class="btn main" data-do="apply-change">Use the new order</button>`);
   if (r === "leftover") return box("bad", `The order was cancelled, but ${o.batches.reduce((a, b) => a + (b.state === "sending" ? b.target : b.pending), 0) || "its"} plates are still waiting to print.`, h`<button class="btn" data-left="1">Print for the shelf</button><button class="btn main" data-left="">Take out of the queue</button>`);
@@ -255,8 +266,8 @@ const VIEWS = {
       <div class="row" style="margin-bottom:14px"><input class="search" type="search" data-search placeholder="Name, variation or SKU" aria-label="Search" value="${listState.q}">
       <select data-set="show" aria-label="Show" style="width:auto">${[["all", "All products"], ["unset", `Without a setup (${S.unset})`], ["removed", "Removed from the shop"]].map(([v, t]) => h`<option value="${v}" ${v === listState.show ? "selected" : ""}>${t}</option>`)}</select></div>
       ${d.products.length ? h`<div class="tablewrap"><table><tr><th>Product</th><th>Shop</th><th>Prints</th><th></th></tr>${d.products.map(p => h`<tr><td><div class="item">${p.image ? h`<img class="pic" src="${safeUrl(p.image)}" alt="" loading="lazy">` : ""}<div>${p.name}${p.variant ? h`, <b>${p.variant}</b>` : ""}<br><small>${p.sku}</small></div></div></td>
-        <td>${p.shop}</td><td>${p.digital ? h`<span class="tag">Nothing to post</span>` : p.mode === "none" ? h`<span class="tag">Not printed</span>` : p.mode ? p.parts.map(x => h`<div>${x.qty} × ${x.name}</div>`) : h`<span class="tag warn">No setup</span>`}</td>
-        <td class="n">${p.digital ? "" : h`<button class="btn" data-setup="${p.id}">${p.mode ? "Change" : "Set up"}</button>`}</td></tr>`)}</table></div>${d.more ? h`<p class="lead">Showing the first 50. Search to narrow it down.</p>` : ""}` : setupHint() || empty(listState.q || listState.show !== "all" ? "Nothing matches." : "Products appear here after the first contact with your shop.")}`, ready: searchable };
+        <td>${p.shop}</td><td>${p.digital ? h`<span class="tag">Nothing to post</span>` : p.mode === "none" ? h`<span class="tag">Not printed</span>` : p.mode ? p.parts.map(x => h`<div>${x.qty} × ${x.name}</div>`) : p.own_files ? h`<span class="tag">Own file per order</span>` : h`<span class="tag warn">No setup</span>`}</td>
+        <td class="n">${p.digital || p.own_files && !p.mode ? "" : h`<button class="btn" data-setup="${p.id}">${p.mode ? "Change" : "Set up"}</button>`}</td></tr>`)}</table></div>${d.more ? h`<p class="lead">Showing the first 50. Search to narrow it down.</p>` : ""}` : setupHint() || empty(listState.q || listState.show !== "all" ? "Nothing matches." : "Products appear here after the first contact with your shop.")}`, ready: searchable };
   },
   async parts() {
     const parts = await api("/api/parts"), live = parts.filter(p => !p.archived), old = parts.filter(p => p.archived);
@@ -267,13 +278,31 @@ const VIEWS = {
     return { body: h`${head("Parts and stock", "Spare pieces from a plate land on the shelf and are used for the next order.", h`<button class="btn main" data-part="new">Add part</button>`)}
       ${live.length ? table(live) : empty("Parts appear here as you set up products.")}${old.length ? h`<details style="margin-top:18px"><summary>Archived (${old.length})</summary><br>${table(old)}</details>` : ""}`, ready: el => { el.parts = parts; } };
   },
+  async filament() {
+    if (!S.bambuddy.set) return setupHint();
+    const d = await api("/api/filament"), grams = g => g == null ? "–" : `${Math.round(g)} g`;
+    const STATE = { ok: ["good", "Enough loaded"], swap: ["warn", "Loaded spool will run out"], load: ["warn", "Not loaded"], buy: ["bad", "Not enough"], unknown: ["", "Weight not known"] };
+    const spoolLink = s => s.spool_id || s.id ? h`<a href="${safeUrl(S.filaman.url)}/spools/${s.spool_id || s.id}" target="_blank" rel="noopener">${s.name}</a>` : h`${s.brand || s.type}`;
+    return h`${head("Filament", "What the queue needs, and what's on your printers.", S.filaman.set ? h`<button class="btn" data-freshfilament>Read again</button>` : "")}
+      ${S.filaman.set ? "" : empty("Connect FilaMan to see how many grams are left on each spool.", h`<a class="btn main" href="#settings">Open Settings</a>`)}
+      ${S.filaman.error ? h`<div class="why bad" style="margin-bottom:16px"><span>${S.filaman.error}</span></div>` : ""}
+      <h2 style="margin:18px 0 10px">Needed by the queue</h2>${d.needs.length ? h`<div class="tablewrap"><table><tr><th>Filament</th><th class="n">Plates</th><th class="n">Needed</th><th class="n">Loaded</th><th class="n">In stock</th></tr>${d.needs.map(r => h`<tr><td style="min-width:170px">${swatch(r.color)} ${r.name || `${r.type}, ${colorName(r.color)}`}<br><small>${r.where.join(" · ") || "Not on a printer it may use"}</small><br><span class="tag ${STATE[r.state][0]}">${STATE[r.state][1]}</span></td>
+        <td class="n">${r.plates}</td><td class="n"><b>${grams(r.needs)}</b>${r.total > r.needs ? h`<br><small>${grams(r.total)} in all</small>` : ""}</td><td class="n">${grams(r.loaded)}</td><td class="n">${grams(r.stock)}</td></tr>`)}</table></div><p class="lead"><small>In stock counts every spool of that filament, loaded ones too. Plates that are printing count in full until they finish.</small></p>` : empty("Nothing is queued.")}
+      <h2 style="margin:28px 0 10px">On the printers</h2><div class="tablewrap"><table><tr><th>Printer</th><th>Slot</th><th>Spool</th><th class="n">Left</th></tr>${d.printers.map(p => p.spools.length ? p.spools.map((s, i) => h`<tr><td>${i ? "" : h`<b>${p.name}</b>`}</td><td>${s.where}</td><td>${swatch(s.color)} ${spoolLink(s)}${S.filaman.set && !s.spool_id && S.filaman.ok ? h`<br><small>No spool assigned in FilaMan</small>` : ""}</td><td class="n">${s.grams != null ? grams(s.grams) : s.remain ? `${s.remain}%` : "–"}</td></tr>`) : h`<tr><td><b>${p.name}</b></td><td colspan="3"><small>${p.connected ? "Nothing loaded" : "Offline"}</small></td></tr>`)}</table></div>
+      ${d.low.length ? h`<h2 style="margin:28px 0 10px">Nearly empty spools</h2><div class="tablewrap"><table>${d.low.map(s => h`<tr><td>${s.color ? swatch(s.color) : ""} ${spoolLink(s)} <small>#${s.id}</small></td><td class="n">${grams(s.grams)}</td></tr>`)}</table></div>` : ""}`;
+  },
   async settings() {
     const s = await api("/api/settings");
     return { body: h`${head("Settings")}
     <form class="panel" id="f-bb"><h2>Bambuddy</h2>
       <label class="f">Address<input name="url" required value="${s.bb_url}" placeholder="http://192.168.1.20:8000"></label>
-      <label class="f">API key<input name="key" type="password" autocomplete="off" placeholder="${s.bb_key_set ? "Saved. Leave empty to keep it." : "bb_…"}"><small>In Bambuddy: Settings, API Keys. It needs Read status and Queue, plus Send notifications if you want messages.</small></label>
+      <label class="f">API key<input name="key" type="password" autocomplete="off" placeholder="${s.bb_key_set ? "Saved. Leave empty to keep it." : "bb_…"}"><small>In Bambuddy: Settings, API Keys. It needs Read status and Queue, plus Send notifications if you want messages, and Manage library for lithophanes made to order.</small></label>
       <p class="err">${S.bambuddy.error}</p><div class="row"><button class="btn main" type="submit">Save and test</button></div></form>
+    <form class="panel" id="f-fm"><h2>FilaMan <small>optional</small></h2><p>Shows how much filament is left on each spool, and warns when the queue needs more than you have. Farmhand only reads from FilaMan.</p>
+      <label class="f">Address<input name="url" value="${s.fm_url}" placeholder="http://192.168.1.20:8000"><small>Empty to disconnect</small></label>
+      <label class="f">API key<input name="key" type="password" autocomplete="off" placeholder="${s.fm_key_set ? "Saved. Leave empty to keep it." : "uak.…"}"><small>In FilaMan: Settings, API Keys.</small></label>
+      <div data-fmprinters></div>
+      <p class="err">${S.filaman.error}</p><div class="row"><button class="btn ${s.fm_url ? "" : "main"}" type="submit">Save and test</button></div></form>
     <section class="panel"><h2>WooCommerce shops</h2>
       ${s.shops.map(x => h`<div class="row" style="justify-content:space-between"><div><b>${x.name}</b> ${x.enabled ? "" : h`<span class="tag">Off</span>`}<br><small>${x.url}${x.last_ok ? ` · last contact ${stamp(x.last_ok)}` : ""}</small>${x.load.requests ? h`<br><small>Last hour: ${n(x.load.requests, "request")}, answered in ${x.load.average} s on average, ${x.load.slowest} s at most</small>` : ""}${x.last_error ? h`<p class="err">${x.last_error}</p>` : ""}</div><button class="btn" data-shop="${x.id}">Edit</button></div>`)}
       <div class="row"><button class="btn ${s.shops.length ? "" : "main"}" data-shop="new">Add shop</button></div></section>
@@ -288,6 +317,7 @@ const VIEWS = {
       <label class="check"><input type="checkbox" name="notify_new" ${s.notify_new ? "checked" : ""}><span>A new order came in</span></label>
       <label class="check"><input type="checkbox" name="notify_pack" ${s.notify_pack ? "checked" : ""}><span>Orders are ready to pack, once a day</span></label>
       <label class="check"><input type="checkbox" name="notify_down" ${s.notify_down ? "checked" : ""}><span>A shop can't be reached for 15 minutes</span></label>
+      <label class="check"><input type="checkbox" name="notify_filament" ${s.notify_filament ? "checked" : ""}><span>The queue needs more filament than FilaMan has</span></label>
       <label class="check"><input type="checkbox" name="badge" ${s.badge ? "checked" : ""}><span>Show the To do count on Bambuddy's sidebar link</span></label>
       <label class="f">Address of Farmhand<input name="public_url" value="${s.public_url}" placeholder="${location.origin}"><small>Used in messages and for the sidebar count. It must match the link you add in Bambuddy.</small></label>
       <label class="f">Other addresses you open Bambuddy at<input name="frame_urls" value="${s.frame_urls.join(", ")}" placeholder="https://print.example.com"><small>Needed for the sidebar if you open Bambuddy at another address than the one at the top of this page. Separate several with commas.</small></label>
@@ -300,10 +330,16 @@ const VIEWS = {
     ready(el) {
       el.shops = s.shops;
       onSubmit($("#f-bb"), f => api("/api/bambuddy", "PUT", Object.fromEntries(f)), r => `Connected: ${n(r.printers, "printer")}, ${n(r.files, "sliced file")}.`);
+      onSubmit($("#f-fm"), f => api("/api/filaman", "PUT", Object.fromEntries(f)), r => r.off ? "FilaMan disconnected." : `Connected: ${n(r.spools, "spool")}, ${n(r.printers, "printer")}.`);
+      if (s.fm_url) api("/api/filaman/printers").then(d => {
+        const box = $("[data-fmprinters]"); if (!box || !d.theirs.length) return;
+        box.innerHTML = put(h`<b>Printers</b><br><small>Matched by name. Change one if FilaMan calls it something else.</small><div class="stack" style="gap:8px;margin-top:8px">${d.theirs.map(p => h`<label class="two" style="align-items:center"><span>${p.name}</span><select data-fmp="${p.id}"><option value="">Not in Bambuddy</option>${d.ours.map(o => h`<option value="${o.id}" ${o.id === p.is ? "selected" : ""}>${o.name}</option>`)}</select></label>`)}</div>`);
+        box.addEventListener("change", () => api("/api/filaman/printers", "PUT", { printers: Object.fromEntries($$("[data-fmp]", box).map(x => [x.dataset.fmp, Number(x.value) || null])) }).then(() => toast("Saved."), e => toast(e.message)));
+      }, () => { });
       onSubmit($("#f-pw"), async f => keepSession((await api("/api/password", "POST", { ...Object.fromEntries(f), framed })).session), "Password changed.");
       onSubmit($("#f-gen"), f => {
         const body = { poll_minutes: Number(f.get("poll_minutes")), handling_days: Number(f.get("handling_days")), public_url: f.get("public_url").trim(), biz_name: f.get("biz_name"), biz_line: f.get("biz_line"), frame_urls: f.get("frame_urls").split(",") };
-        for (const k of ["auto_send", "ask_at_send", "manual_start", "notify_todo", "notify_new", "notify_pack", "notify_down", "badge"]) body[k] = f.has(k);
+        for (const k of ["auto_send", "ask_at_send", "manual_start", "notify_todo", "notify_new", "notify_pack", "notify_down", "notify_filament", "badge"]) body[k] = f.has(k);
         body.carriers = f.get("carriers").split("\n").filter(l => l.trim()).map(l => { const i = l.indexOf("|"); return i < 0 ? { name: l.trim(), url: "" } : { name: l.slice(0, i).trim(), url: l.slice(i + 1).trim() }; });
         return api("/api/settings", "PUT", body);
       }, "Saved.");
@@ -328,6 +364,11 @@ async function openOrder(id) {
     <div><h3>History</h3><ul class="events">${o.events.map(e => h`<li><time>${stamp(e.at)}</time><span>${e.text}</span></li>`)}</ul></div>
     <footer>${["todo", "production", "pack"].includes(o.state) ? h`<button class="btn" data-aside="${o.id}">Set aside</button>` : ""}${o.state === "cancelled" ? h`<button class="btn" data-back="${o.id}">Bring back</button>` : ""}${shopLink(o)}${o.state === "pack" ? h`<button class="btn main" data-ship="${o.id}">Ship</button>` : ""}<button class="btn" data-close>Close</button></footer></div>`);
 }
+/** The shop saved the change but crashed afterwards: the parcel is fine, the shop isn't. */
+const shopTrouble = list => openDialog(h`<div class="dlg"><h2>Shipped, but your shop has a problem</h2>${[...new Set(list)].map(w => h`<p>${w}</p>`)}
+  <p>Nothing needs doing in Farmhand. Something in the shop crashed after saving, usually another plugin or an email, so check that the buyer got the emails. The cause is in WooCommerce, Status, Logs, in the file that starts with “fatal-errors”.</p>
+  <footer><button class="btn main" data-close>Close</button></footer></div>`);
+const warned = [];
 function shipDialog(ids) {
   const orders = ids.map(id => S.orders.find(o => o.id === id)).filter(o => o?.state === "pack");
   if (!orders.length) return toast("Tick the orders you're shipping first.");
@@ -342,14 +383,15 @@ function shipDialog(ids) {
   onSubmit(form, async f => {
     const carrier = f.get("carrier"); try { localStorage.setItem("carrier", carrier || "-"); } catch { }
     const failed = [];
+    warned.length = 0;
     for (const o of orders) {
       const field = form.elements[`t${o.id}`];
       if (field.dataset.done) continue;
-      try { await api(`/api/orders/${o.id}/ship`, "POST", { carrier, tracking: f.get(`t${o.id}`), notify: f.has("notify") }); field.dataset.done = 1; field.readOnly = true; }
+      try { const r = await api(`/api/orders/${o.id}/ship`, "POST", { carrier, tracking: f.get(`t${o.id}`), notify: f.has("notify") }); warned.push(...r.warnings.map(w => `#${o.number}: ${w}`)); field.dataset.done = 1; field.readOnly = true; }
       catch (e) { failed.push(`#${o.number}: ${e.message}`); }
     }
     if (failed.length) throw new Error(failed.join(" "));
-  }, `${n(orders.length, "order")} shipped.`);
+  }, () => { if (warned.length) setTimeout(() => shopTrouble(warned)); return `${n(orders.length, "order")} shipped.`; });
 }
 /** What a product prints. */
 async function setupDialog(id) {
@@ -402,8 +444,10 @@ function picker(key, v, ctx) {
     for (const p of targets()) for (const s of p.spools) {
       if (s.type.toUpperCase() !== c.type.toUpperCase()) continue;
       let entry = spools.find(x => sameSpool(x, s));
-      if (!entry) spools.push(entry = { ...s, places: [] });
-      entry.places.push(`${v.printer_id ? "" : `${p.name}, `}${s.where}${s.remain ? ` (${s.remain}% left)` : ""}`);
+      if (!entry) spools.push(entry = { ...s, places: [], most: s.grams });
+      else if (entry.most != null) entry.most = s.grams == null ? null : Math.max(entry.most, s.grams);
+      entry.places.push(`${v.printer_id ? "" : `${p.name}, `}${s.where}${s.grams != null ? ` (${Math.round(s.grams)} g left)` : s.remain ? ` (${s.remain}% left)` : ""}`);
+      if (s.name) entry.name ||= s.name;
     }
     return spools;
   };
@@ -415,7 +459,7 @@ function picker(key, v, ctx) {
     const row = (value, on, color, title, note) => h`<label class="spool"><input type="radio" name="fil_${key}_${c.slot_id}" value="${value}" ${on ? "checked" : ""}>${color && swatch(color)}<span>${title}<small>${note}</small></span></label>`;
     return h`<fieldset data-slot="${c.slot_id}" data-type="${c.type}"><legend>${ctx().filaments.length > 1 ? `Filament ${c.slot_id}, ${c.type}` : `Filament, ${c.type}`}</legend>
       ${row("", !chosen, c.color || "#ffffff", `As sliced, ${colorName(c.color || "#ffffff")}`, targets().some(p => p.connected) && !sliced ? "Not loaded now. Bambuddy would use the nearest colour of this material." : "Bambuddy picks the best match when it prints")}
-      ${list.map((s, i) => row(i, i === hit, s.color, `${s.brand || s.type}, ${colorName(s.color)}`, s.places.join(" · ")))}
+      ${list.map((s, i) => row(i, i === hit, s.color, s.name ? (s.name.toLowerCase().includes(colorName(s.color)) ? s.name : `${s.name}, ${colorName(s.color)}`) : `${s.brand || s.type}, ${colorName(s.color)}`, h`${s.places.join(" · ")}${s.most != null && c.used_grams > s.most ? h`<br><span class="err">Not enough for one plate, which needs ${Math.round(c.used_grams)} g.</span>` : ""}`))}
       ${away ? row("keep", true, chosen.color, chosen.color_name, `Not loaded now. ${waits}`) : ""}
       <div class="row">${row("own", own, null, "Another colour", waits)}<input type="color" aria-label="Another colour" value="${(own ? chosen.color : c.color || "#ffffff").slice(0, 7)}"></div></fieldset>`;
   };
@@ -578,6 +622,17 @@ function shopDialog(s) {
   onSubmit(f, d => api(s ? `/api/shops/${s.id}` : "/api/shops", s ? "PUT" : "POST", { name: d.get("name"), url: d.get("url"), ck: d.get("ck").trim(), cs: d.get("cs").trim(), import_statuses: d.get("import_statuses").split(","), done_status: d.get("done_status"), enabled: s ? d.has("enabled") : true }), s ? "Saved." : "Connected. Products and orders are coming in.");
   $("[data-delshop]", f)?.addEventListener("click", () => confirmDialog(`Remove ${s.name}?`, "Its products, setups and order history are deleted from Farmhand. Nothing changes in the shop.", "Remove shop", () => api(`/api/shops/${s.id}`, "DELETE"), "Shop removed."));
 }
+/** For a file sliced outside Bambuddy: nothing there says which order it belongs to. */
+async function pickFileDialog(id) {
+  openDialog(h`<div class="dlg"><p>Reading Bambuddy's library…</p></div>`);
+  let files;
+  try { files = (await api("/api/bambuddy/files")).sort((a, b) => b.id - a.id).slice(0, 200); }
+  catch (e) { openDialog(h`<div class="dlg"><p class="err">${e.message}</p><footer><button class="btn" data-close>Close</button></footer></div>`); return; }
+  openDialog(h`<form class="dlg"><h2>Choose the sliced file</h2><p>Only needed if you sliced it outside Bambuddy and uploaded the result.</p>
+    <label class="f">Sliced file in Bambuddy, newest first<select name="file" required><option value="">Choose a file</option>${files.map(f => h`<option value="${f.id}">${f.filename}</option>`)}</select></label>
+    <p class="err"></p><footer><button class="btn" type="button" data-close>Cancel</button><button class="btn main" type="submit">Use this file</button></footer></form>`);
+  onSubmit($("form", dlg), f => api(`/api/items/${id}/file`, "POST", { file_id: Number(f.get("file")) }), "The order prints from this file.");
+}
 function confirmDialog(title, text, yes, fn, done) {
   openDialog(h`<form class="dlg"><h2>${title}</h2><p>${text}</p><p class="err"></p><footer><button class="btn" type="button" data-close>Cancel</button><button class="btn main" type="submit">${yes}</button></footer></form>`);
   onSubmit($("form", dlg), fn, done);
@@ -607,6 +662,8 @@ document.addEventListener("click", async e => {
     else if (d.sendall) await act(b, async () => { for (const id of d.sendall.split(",")) await api(`/api/orders/${id}/send`, "POST"); }, "Sent to production.");
     else if ("left" in d) { if (await act(b, () => api(`/api/orders/${order}/leftover`, "POST", { keep: !!d.left }))) inDialog(); }
     else if (d.skip) { if (await act(b, () => api(`/api/items/${d.skip}/skip`, "POST", { skip: !!d.to }))) inDialog(); }
+    else if (d.pickfile) await pickFileDialog(d.pickfile);
+    else if (d.retryfile) await act(b, () => api(`/api/items/${d.retryfile}/file/retry`, "POST"), "The print file is in Bambuddy.");
     else if (d.setup) await setupDialog(d.setup);
     else if (d.aside) confirmDialog("Set this order aside?", "Farmhand stops working on it. The shop and the buyer aren't told. You can bring it back from Shipped.", "Set aside", () => api(`/api/orders/${d.aside}/set-aside`, "POST"), "Set aside.");
     else if (d.back) { if (await act(b, () => api(`/api/orders/${d.back}/bring-back`, "POST"), "Brought back.")) inDialog(); }
@@ -617,6 +674,7 @@ document.addEventListener("click", async e => {
     else if (d.archivepart) { if (await act(b, () => api(`/api/parts/${d.archivepart}/archive`, "POST", { archived: !!d.to }))) inDialog(); }
     else if (d.shop) shopDialog(d.shop === "new" ? null : main.shops.find(s => s.id == d.shop));
     else if ("sync" in d) await act(b, () => api(`/api/sync${d.sync ? "?full=1" : ""}`, "POST"), d.sync ? "Reading all products. This can take a few minutes." : "Shops checked.");
+    else if ("freshfilament" in d) await act(b, () => api("/api/filament?fresh=1"));
     else if ("notifytest" in d) await act(b, () => api("/api/notify-test", "POST"), r => r.channels ? `Sent to ${n(r.channels, "channel")}.` : "Bambuddy has no channel with “Messages from connected apps” switched on.");
     else if ("archive" in d) confirmDialog("Archive old orders?", "Orders closed more than 90 days ago move to the archive. You can still search them there.", "Archive", () => api("/api/archive", "POST", { days: 90 }), r => `${n(r.archived, "order")} archived.`);
     else if ("logout" in d) { await api("/api/logout", "POST"); keepSession(""); boot(); }

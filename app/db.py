@@ -53,6 +53,11 @@ CREATE TABLE IF NOT EXISTS items (
   id INTEGER PRIMARY KEY, order_id INTEGER NOT NULL REFERENCES orders(id) ON DELETE CASCADE, line_id INTEGER NOT NULL,
   product_id INTEGER REFERENCES products(id) ON DELETE SET NULL, name TEXT NOT NULL, sku TEXT NOT NULL DEFAULT '',
   qty INTEGER NOT NULL, options TEXT NOT NULL DEFAULT '[]', skip INTEGER NOT NULL DEFAULT 0, UNIQUE (order_id, line_id));
+CREATE TABLE IF NOT EXISTS designs (
+  order_id INTEGER NOT NULL REFERENCES orders(id) ON DELETE CASCADE, line_id INTEGER NOT NULL,
+  mode TEXT NOT NULL, w REAL NOT NULL, h REAL NOT NULL, state TEXT NOT NULL DEFAULT 'fetch', error TEXT,
+  tries INTEGER NOT NULL DEFAULT 0, next_try REAL NOT NULL DEFAULT 0, preview TEXT, source_id INTEGER, source_name TEXT,
+  part_id INTEGER REFERENCES parts(id), filaments INTEGER, picked INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (order_id, line_id));
 CREATE TABLE IF NOT EXISTS needs (
   order_id INTEGER NOT NULL REFERENCES orders(id) ON DELETE CASCADE, part_id INTEGER NOT NULL REFERENCES parts(id),
   qty INTEGER NOT NULL, allocated INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (order_id, part_id));
@@ -73,9 +78,9 @@ CREATE TABLE IF NOT EXISTS events (
 # Columns added since the first version; older databases get them on start.
 ADDED = {
     "needs": {"own": "INTEGER NOT NULL DEFAULT 0", "choice": "TEXT"},
-    "parts": {"printer_name": "TEXT"},
+    "parts": {"printer_name": "TEXT", "one_off": "INTEGER NOT NULL DEFAULT 0"},
     "shops": {"product_run": "TEXT"},
-    "products": {"stamp": "TEXT", "seen_run": "TEXT"},
+    "products": {"stamp": "TEXT", "seen_run": "TEXT", "own_files": "INTEGER NOT NULL DEFAULT 0"},
     "orders": {"pickup": "INTEGER NOT NULL DEFAULT 0"},
     "batches": {"last_failed": "INTEGER NOT NULL DEFAULT 0", "reprint": "INTEGER NOT NULL DEFAULT 0",
                 "to_count": "INTEGER NOT NULL DEFAULT 0", "own": "INTEGER NOT NULL DEFAULT 0"},
@@ -150,6 +155,10 @@ DEFAULTS = {
     "poll_minutes": 2,
     "bb_url": "",
     "bb_key": "",
+    "fm_url": "",
+    "fm_key": "",
+    "fm_printers": {},
+    "notify_filament": True,
     "public_url": "",
     "frame_urls": [],
     "notify_todo": True,

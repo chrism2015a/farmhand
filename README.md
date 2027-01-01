@@ -28,6 +28,18 @@ Farmhand only makes outgoing connections, so nothing needs opening on the firewa
 2. In To do, press Send on an order and check Bambuddy's queue.
 3. When that looks right, switch on **Send paid orders automatically**.
 
+## Lithophanes made to order
+
+For shops with the Photo to Lithophane plugin (1.1.0 or newer). There is nothing to set up under Products. The Bambuddy key also needs **Manage library**.
+
+1. A paid order comes in. Farmhand fetches its 3MF from the shop, checks that it's whole and puts it in Bambuddy's library, in the folder **Lithophanes**. The file name starts with the order number.
+2. Slice it in Bambuddy. Farmhand finds the result and links it to the order. Slice again as often as you like before you send: the newest is used. If you slice elsewhere, upload the result and use **Choose a sliced file** in To do.
+3. Check it in To do and press Send. A lithophane never prints before you do, also with "Send paid orders automatically" on.
+
+For colour, slice with cyan, magenta, yellow and white in the slots set in the plugin, and with the layer heights it gives. Farmhand warns when a colour file uses only one filament.
+
+If the shop or Bambuddy can't be reached, Farmhand tries again, at most every 30 minutes. The files stay in Bambuddy's library until you delete them there. They show customers' photos, so clear the folder now and then.
+
 ## How it behaves
 
 - **Stock.** All pieces of a part share one shelf. Spare pieces from a plate go to the next order. Oldest order first.
@@ -42,6 +54,12 @@ Farmhand only makes outgoing connections, so nothing needs opening on the firewa
 - **Privacy.** Names, emails and addresses are not stored, only the country. Buyer options, such as a name to print, are.
 
 Not included: split shipments, postage labels, Shopify and Etsy.
+
+## FilaMan
+
+Optional. Create a key in FilaMan under Settings, API Keys, and enter it with FilaMan's address in Farmhand's Settings. The filament picker then shows the grams left on each spool, and the Filament page compares the queue with your stock. Printers are matched by name; change that in Settings if the names differ.
+
+Farmhand never writes to FilaMan. FilaMan's own Bambuddy plugin takes off what each print used, so that plugin has to be set up for the weights to be right. Tested with FilaMan System as of 1 January 2027.
 
 ## Behind Nginx Proxy Manager, and in Bambuddy's sidebar
 
@@ -66,4 +84,4 @@ start it again and use the setup code.
     venv/bin/uvicorn app.main:app --port 8095
     venv/bin/python -m pytest
 
-`app/engine.py` holds the rules, `app/worker.py` the syncing, `app/woo.py` and `app/bambuddy.py` the APIs. Fonts: Barlow, SIL Open Font License.
+`app/engine.py` holds the rules, `app/worker.py` the syncing, `app/designs.py` the print files that come with an order, `app/woo.py` and `app/bambuddy.py` the APIs. Fonts: Barlow, SIL Open Font License.

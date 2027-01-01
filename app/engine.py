@@ -185,7 +185,7 @@ def queue_plates(part_id: int, plates: int, order_id: int | None, reprint: bool 
         spec |= {k: choice.get(k) for k in ("target_model", "printer_id", "printer_name", "colors")}
     return db.run(
         """INSERT INTO batches(part_id,order_id,name,label,target,per_plate,spec,created_at,reprint,own) VALUES(?,?,?,?,?,?,?,?,?,?)""",
-        part_id, order_id, f"#{number} {part['name']}" if number else f"Stock: {part['name']}",
+        part_id, order_id, part["name"] if part["one_off"] else f"#{number} {part['name']}" if number else f"Stock: {part['name']}",
         f"#{number}" if number else "Stock", plates, part["per_plate"], json.dumps(spec), db.now(), int(reprint), int(own),
     ).lastrowid
 
@@ -247,8 +247,9 @@ def print_missing(order_id: int, reprint: bool = False) -> int:
 
 def items_of(order_id: int) -> list[dict]:
     return db.rows(
-        """SELECT i.*, p.mode, p.digital, p.ignore_options, p.image, p.variant FROM items i
-           LEFT JOIN products p ON p.id=i.product_id WHERE i.order_id=? ORDER BY i.id""",
+        """SELECT i.*, p.mode, p.digital, p.ignore_options, p.image, p.variant, d.state file_state, d.part_id file_part FROM items i
+           LEFT JOIN products p ON p.id=i.product_id
+           LEFT JOIN designs d ON d.order_id=i.order_id AND d.line_id=i.line_id WHERE i.order_id=? ORDER BY i.id""",
         order_id,
     )
 
@@ -264,10 +265,13 @@ def blockers(order: dict, items: list[dict] | None = None) -> list[str]:
     if order["woo_status"] not in import_statuses(order["shop_id"]):
         out.append("unpaid")
     live = [i for i in items if i["qty"] > 0 and not i["skip"] and not i["digital"]]
-    if any(i["mode"] is None for i in live):
+    if any(i["mode"] is None and not i["file_state"] for i in live):
         out.append("setup")
+    if any(i["file_state"] and i["file_state"] != "ready" for i in live):
+        out.append("file")
     if not order["approved"]:
-        if any(json.loads(i["options"]) and not i["ignore_options"] for i in live):
+        # A file made for one buyer is always looked at first, whatever the settings.
+        if any(i["file_state"] or (json.loads(i["options"]) and not i["ignore_options"]) for i in live):
             out.append("personalised")
         if not db.get("auto_send"):
             out.append("held")
@@ -277,7 +281,13 @@ def blockers(order: dict, items: list[dict] | None = None) -> list[str]:
 def wanted(order_id: int) -> dict[int, int]:
     need: dict[int, int] = {}
     for i in items_of(order_id):
-        if i["skip"] or i["digital"] or i["mode"] != "print":
+        if i["skip"] or i["digital"]:
+            continue
+        if i["file_state"]:
+            if i["file_part"] and i["qty"]:
+                need[i["file_part"]] = need.get(i["file_part"], 0) + i["qty"]
+            continue
+        if i["mode"] != "print":
             continue
         for pp in db.rows("SELECT part_id, qty FROM product_parts WHERE product_id=?", i["product_id"]):
             if i["qty"]:
@@ -383,6 +393,40 @@ def options_of(line: dict, attrs: list[str]) -> list[dict]:
     return out
 
 
+def design_of(line: dict) -> dict | None:
+    """The one-off print file that Photo to Lithophane keeps with an order line."""
+    d = next((m.get("value") for m in line.get("meta_data") or [] if m.get("key") == "_ptl_design"), None)
+    try:
+        if d["mode"] in ("mono", "colour") and 0 < float(d["w"]) < 2000 and 0 < float(d["h"]) < 2000:
+            return {"mode": d["mode"], "w": float(d["w"]), "h": float(d["h"])}
+    except (KeyError, TypeError, ValueError):
+        pass
+    return None
+
+
+def set_design_file(order_id: int, line_id: int, file: dict, filaments: int | None, picked: bool) -> bool:
+    """A sliced file for an order line with its own design. It becomes a part
+    that only this line uses. False if the order has moved on meanwhile."""
+    with db.tx():
+        d = db.one("""SELECT d.*, o.number, o.state order_state FROM designs d JOIN orders o ON o.id=d.order_id
+                      WHERE d.order_id=? AND d.line_id=?""", order_id, line_id)
+        if not d or d["order_state"] != "todo":
+            return False
+        size = f"{d['w']:g} × {d['h']:g} mm"
+        v = {**file, "name": f"#{d['number']} Lithophane {d['mode']} {size}", "per_plate": 1, "colors": "[]",
+             "printer_id": None, "printer_name": None, "plate_name": None, "one_off": 1}
+        if d["part_id"]:
+            db.run(f"UPDATE parts SET {','.join(k + '=?' for k in v)} WHERE id=?", *v.values(), d["part_id"])
+            part_id = d["part_id"]
+        else:
+            part_id = db.run(f"INSERT INTO parts({','.join(v)}) VALUES({','.join('?' * len(v))})", *v.values()).lastrowid
+        db.run("UPDATE designs SET state='ready', error=NULL, part_id=?, filaments=?, picked=? WHERE order_id=? AND line_id=?",
+               part_id, filaments, int(picked), order_id, line_id)
+        log(order_id, f"Prints from {file['file_name']}.")
+        release(order_id)
+    return True
+
+
 def parse_items(shop_id: int, woo: dict, refunded: dict[int, int]) -> list[dict]:
     out = []
     for li in woo.get("line_items") or []:
@@ -397,6 +441,7 @@ def parse_items(shop_id: int, woo: dict, refunded: dict[int, int]) -> list[dict]
             "sku": str(li.get("sku") or "")[:100],
             "qty": max(0, math.ceil(float(li.get("quantity") or 0)) - refunded.get(li["id"], 0)),
             "options": json.dumps(options_of(li, json.loads(product["attrs"]) if product else [])),
+            "design": design_of(li),
         })
     return out
 
@@ -417,6 +462,18 @@ def replace_items(order_id: int, items: list[dict]) -> None:
             order_id, i["line_id"], i["product_id"], i["name"], i["sku"], i["qty"], i["options"],
             int(i["line_id"] in skipped),
         )
+    note_designs(order_id, items)
+
+
+def note_designs(order_id: int, items: list[dict]) -> None:
+    """Remember which lines bring their own print file. A new one takes back an
+    earlier go-ahead: nobody has seen it yet."""
+    for i in items:
+        d = i.get("design")
+        if d and db.run("INSERT OR IGNORE INTO designs(order_id,line_id,mode,w,h) VALUES(?,?,?,?,?)",
+                        order_id, i["line_id"], d["mode"], d["w"], d["h"]).rowcount:
+            db.run("UPDATE orders SET approved=0 WHERE id=?", order_id)
+            db.run("UPDATE products SET own_files=1 WHERE id=?", i["product_id"])
 
 
 def _physical(items: list[dict]) -> bool:
@@ -477,6 +534,8 @@ def upsert(shop: dict, woo: dict, refunded: dict[int, int]) -> int | None:
         if status in ("completed", shop["done_status"]) and status not in wanted_statuses:
             finish(oid, "Marked complete in the shop.")
             return oid
+        if order["state"] == "todo":
+            note_designs(oid, items)
         if _same_items(oid, items):
             db.run("UPDATE orders SET pending_items=NULL WHERE id=?", oid)
         elif not any(i["qty"] for i in items):
@@ -497,7 +556,7 @@ def apply_change(order_id: int) -> None:
         if not order["pending_items"] or order["state"] not in ("production", "pack"):
             return
         replace_items(order_id, json.loads(order["pending_items"]))
-        if any(i["mode"] is None and i["qty"] and not i["skip"] and not i["digital"] for i in items_of(order_id)):
+        if any((i["file_state"] != "ready" if i["file_state"] else i["mode"] is None) and i["qty"] and not i["skip"] and not i["digital"] for i in items_of(order_id)):
             # A new item without a setup: back to the start, plates keep running.
             _drop_needs(order_id)
             db.run("UPDATE orders SET pending_items=NULL, state='todo' WHERE id=?", order_id)

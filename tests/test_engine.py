@@ -420,6 +420,7 @@ def test_loaded_spools_are_read_from_a_printer_status():
                                    {"id": 1, "tray_type": "", "tray_color": None}, {"id": 2, "tray_type": "PETG", "tray_color": "bad", "remain": -1}]},
                 {"id": 128, "is_ams_ht": True, "tray": [{"id": 0, "tray_type": "PA", "tray_color": "000000FF"}]}],
         "vt_tray": [{"id": 254, "tray_type": "TPU", "tray_color": "FFFFFFFF"}]})
+    assert [s["slot_no"] for s in found] == [4, 6, 512, 1000]
     assert [(s["where"], s["type"], s["color"], s["remain"]) for s in found] == [
         ("AMS B, slot 1", "PLA", "#FF0000FF", 40), ("AMS B, slot 3", "PETG", "#808080", None),
         ("AMS HT A", "PA", "#000000FF", None), ("External spool", "TPU", "#FFFFFFFF", None)]
@@ -508,3 +509,36 @@ def test_everything_can_be_printed_new_despite_stock():
     a = held(1, 5)
     engine.release(a, [{**WHITE, "colors": [], "fresh": True}])
     assert plates() == 2 and state(a) == "production" and engine.spare(1) == 10
+
+
+def _crashing_shop(monkeypatch, saves):
+    """Answers 500 to every change; ``saves`` says whether it's kept anyway."""
+    order, notes, writes = {"id": 1, "number": "1", "status": "processing", "line_items": []}, [], []
+
+    def shop(req):
+        body = json.loads(req.content) if req.content else None
+        if req.method == "GET":
+            return httpx.Response(200, json=notes if req.url.path.endswith("/notes") else order)
+        writes.append(req.method)
+        if saves:
+            notes.append(body) if req.method == "POST" else order.update(body)
+        return httpx.Response(500, json={"message": "There has been a critical error on this website."})
+
+    init = Woo.__init__
+    monkeypatch.setattr(Woo, "__init__", lambda self, s, transport=None, gentle=False: init(self, s, httpx.MockTransport(shop)))
+    engine.move_stock(1, 1, "t")
+    return take(woo_order(1)), writes
+
+
+def test_shop_that_saves_and_then_crashes_counts_as_shipped(monkeypatch):
+    a, writes = _crashing_shop(monkeypatch, True)
+    warnings = asyncio.run(worker.ship(a, "Evri", "T1", True))
+    assert len(warnings) == 2 and writes == ["POST", "PUT"]
+    assert state(a) == "shipped" and db.val("SELECT tracking FROM orders") == "T1"
+
+
+def test_shop_that_crashes_without_saving_does_not(monkeypatch):
+    a, _ = _crashing_shop(monkeypatch, False)
+    with pytest.raises(WooError):
+        asyncio.run(worker.ship(a, "Evri", "T1", True))
+    assert state(a) == "pack"

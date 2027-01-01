@@ -7,7 +7,7 @@ import secrets
 import time
 from datetime import datetime, timedelta, timezone
 
-from . import db, engine
+from . import db, designs, engine, filaman
 from .bambuddy import Bambuddy, BambuddyError
 from .woo import Woo, WooError
 
@@ -19,6 +19,7 @@ _bb_lock = asyncio.Lock()
 _ship_lock = asyncio.Lock()
 _shop_locks: dict[int, asyncio.Lock] = {}
 _kick = asyncio.Event()
+_kick_files = asyncio.Event()
 _failures: dict[int, int] = {}  # failed syncs in a row, per shop
 _products_checked: dict[int, float] = {}
 
@@ -26,6 +27,7 @@ _products_checked: dict[int, float] = {}
 def kick() -> None:
     """Run the Bambuddy sync now instead of at the next tick."""
     _kick.set()
+    _kick_files.set()
 
 
 def install_id() -> str:
@@ -224,9 +226,28 @@ def _age(stamp: str) -> timedelta:
     return datetime.now(timezone.utc) - datetime.fromisoformat(stamp.replace("Z", "+00:00"))
 
 
-async def ship(order_id: int, carrier: str, tracking: str, notify_buyer: bool) -> None:
+async def _despite_crash(send, went_through, what: str, warnings: list[str]) -> None:
+    """Send a change to the shop. WooCommerce saves first and then runs other
+    plugins and emails; when one of those crashes it answers with an error
+    although the change is in. So after such an answer, look before believing it."""
+    try:
+        await send
+    except WooError as e:
+        if e.status is not None and e.status < 500:
+            raise
+        try:
+            done = await went_through()
+        except WooError:
+            done = False
+        if not done:
+            raise
+        warnings.append(f"The shop reported an error ({e.status or 'no answer in time'}) but {what}.")
+
+
+async def ship(order_id: int, carrier: str, tracking: str, notify_buyer: bool) -> list[str]:
     """Report an order as shipped. Safe to repeat after an error: tracking that
-    already reached the shop isn't posted twice."""
+    already reached the shop isn't posted twice. Returns warnings."""
+    warnings: list[str] = []
     order = db.one("SELECT * FROM orders WHERE id=?", order_id)
     shop = db.one("SELECT * FROM shops WHERE id=?", order["shop_id"])
     async with _ship_lock:
@@ -242,20 +263,28 @@ async def ship(order_id: int, carrier: str, tracking: str, notify_buyer: bool) -
                 if current["status"] in engine.DEAD_STATUSES:
                     engine.upsert(shop, current, {})
                     raise WooError(f"The shop has this order as {current['status']}. Don't send it.")
+                base = f"wc/v3/orders/{order['woo_id']}"
                 if tracking and not order["tracking_posted"]:
+                    path = f"{shop['tracking_plugin']}/orders/{order['woo_id']}/shipment-trackings" if shop["tracking_plugin"] else f"{base}/notes"
+
+                    async def tracking_there() -> bool:
+                        return any(tracking in str(x.get("tracking_number") or x.get("note") or "") for x in await woo.json("GET", path))
+
                     if shop["tracking_plugin"]:
-                        await woo.json("POST", f"{shop['tracking_plugin']}/orders/{order['woo_id']}/shipment-trackings", body={
+                        body = {
                             "custom_tracking_provider": carrier or "Carrier", "custom_tracking_link": link,
                             "tracking_number": tracking, "date_shipped": db.now()[:10],
-                        })
+                        }
                     else:
                         text = f"Your order is on its way with {carrier or 'our carrier'}. Tracking number: {tracking}"
-                        await woo.json("POST", f"wc/v3/orders/{order['woo_id']}/notes", body={
-                            "note": f"{text}\n{link}".strip(), "customer_note": notify_buyer,
-                        })
+                        body = {"note": f"{text}\n{link}".strip(), "customer_note": notify_buyer}
+                    await _despite_crash(woo.call("POST", path, body=body), tracking_there, "the tracking number is saved", warnings)
                     db.run("UPDATE orders SET tracking_posted=1 WHERE id=?", order_id)
                 if current["status"] != shop["done_status"]:
-                    await woo.json("PUT", f"wc/v3/orders/{order['woo_id']}", body={"status": shop["done_status"]})
+                    async def complete() -> bool:
+                        return (await woo.json("GET", base))["status"] == shop["done_status"]
+
+                    await _despite_crash(woo.call("PUT", base, body={"status": shop["done_status"]}), complete, "the order is complete", warnings)
         except WooError as e:
             if db.val("SELECT state FROM orders WHERE id=?", order_id) == "pack":
                 db.run("UPDATE orders SET error=? WHERE id=?", f"Not shipped: {e}", order_id)
@@ -267,6 +296,9 @@ async def ship(order_id: int, carrier: str, tracking: str, notify_buyer: bool) -
             )
             collected = order["pickup"] and not carrier and not tracking
             engine.finish(order_id, "Picked up by the buyer." if collected else f"Shipped{' with ' + carrier if carrier else ''}{', ' + tracking if tracking else ''}.")
+            for w in warnings:
+                engine.log(order_id, w + " An email or another plugin may not have finished.")
+    return warnings
 
 
 # ---- Bambuddy -------------------------------------------------------------
@@ -372,6 +404,27 @@ async def notify(title: str, message: str) -> None:
         log.warning("notification not sent: %s", e)
 
 
+async def _report_filament() -> None:
+    """Say once when the queue needs more of a filament than there is."""
+    if not filaman.connected() or not db.get("notify_filament"):
+        return
+    try:
+        async with Bambuddy() as bb:
+            rows = (await filaman.overview(bb))["needs"]
+    except BambuddyError:
+        return
+    if filaman.STATUS["error"]:
+        return
+    lacking = {f"{r['type']} {r['color']}": r for r in rows if r["state"] == "buy"}
+    told = set(db.get("filament_told") or [])
+    fresh = [r for k, r in lacking.items() if k not in told]
+    if set(lacking) != told:
+        db.put("filament_told", sorted(lacking))
+    if fresh:
+        await notify("Not enough filament", ", ".join(
+            f"{r['name'] or r['type']}: {r['total']:.0f} g needed, {r['stock']:.0f} g left" for r in fresh[:5]))
+
+
 async def report() -> None:
     """Tell people about new To do entries, and Bambuddy's sidebar the count."""
     todo = engine.attention()
@@ -389,6 +442,7 @@ async def report() -> None:
         if waiting:
             db.put("pack_told", today.date().isoformat())
             await notify("Ready to pack", f"{waiting} order{'s' if waiting != 1 else ''} in To pack")
+    await _report_filament()
     if db.get("badge") and db.get("public_url") and db.get("bb_url"):
         try:
             async with Bambuddy() as bb:
@@ -407,6 +461,21 @@ async def shops_loop() -> None:
                 due[s["id"]] = time.time() + 60 * wait_minutes(s["id"])
                 kick()
         await asyncio.sleep(5)
+
+
+async def files_loop() -> None:
+    """Print files that come with orders. Apart from the queue, because fetching
+    one can take a while."""
+    while True:
+        _kick_files.clear()
+        try:
+            await designs.sync()
+        except Exception:
+            log.exception("print file tick failed")
+        try:
+            await asyncio.wait_for(_kick_files.wait(), 15)
+        except asyncio.TimeoutError:
+            pass
 
 
 async def bambuddy_loop() -> None:

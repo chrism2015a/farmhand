@@ -16,8 +16,8 @@ from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
-from . import db, engine, security, woo, worker
-from .bambuddy import Bambuddy, BambuddyError, spools
+from . import db, designs, engine, filaman, security, woo, worker
+from .bambuddy import Bambuddy, BambuddyError
 from .woo import Woo, WooError, clean_url
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
@@ -38,7 +38,8 @@ async def lifespan(_: FastAPI):
     if not security.has_password():
         log.warning("First start. Open Farmhand and set a password with this setup code: %s", security.setup_code())
     tasks = [] if os.environ.get("FARMHAND_NO_WORKER") else [
-        asyncio.create_task(worker.shops_loop()), asyncio.create_task(worker.bambuddy_loop())
+        asyncio.create_task(worker.shops_loop()), asyncio.create_task(worker.bambuddy_loop()),
+        asyncio.create_task(worker.files_loop()),
     ]
     yield
     for t in tasks:
@@ -74,6 +75,8 @@ async def headers(request: Request, call_next):
 
 @app.exception_handler(WooError)
 @app.exception_handler(BambuddyError)
+@app.exception_handler(designs.DesignError)
+@app.exception_handler(filaman.FilamanError)
 async def upstream(_: Request, e: Exception):
     return JSONResponse({"detail": str(e)}, 502)
 
@@ -169,6 +172,12 @@ def _on(spec: str) -> dict:
     return {k: s.get(k) for k in ("target_model", "printer_id", "printer_name", "colors")}
 
 
+def _file_view(order_id: int, line_id: int) -> dict | None:
+    """Where the one-off print file of an order line has got to."""
+    return db.one("""SELECT d.state, d.error, d.mode, d.preview, d.source_name, d.filaments, p.file_name, p.target_model, p.printer_id, p.print_seconds
+                     FROM designs d LEFT JOIN parts p ON p.id=d.part_id WHERE d.order_id=? AND d.line_id=?""", order_id, line_id)
+
+
 def order_view(o: dict, reasons: list[str], short: dict[int, int], full: bool = False) -> dict:
     shop = db.one("SELECT name, url FROM shops WHERE id=?", o["shop_id"])
     out = {k: o[k] for k in (
@@ -179,6 +188,7 @@ def order_view(o: dict, reasons: list[str], short: dict[int, int], full: bool = 
         "items": [{
             "id": i["id"], "product_id": i["product_id"], "name": i["name"], "sku": i["sku"], "qty": i["qty"], "image": i["image"],
             "options": json.loads(i["options"]), "skip": i["skip"], "digital": i["digital"], "mode": i["mode"],
+            "file": _file_view(o["id"], i["line_id"]) if i["file_state"] else None,
         } for i in engine.items_of(o["id"]) if i["qty"]],
         "needs": [{**n, "short": short.get(n["part_id"], 0)} for n in db.rows(
             "SELECT n.part_id, n.qty, n.allocated, n.own, p.name FROM needs n JOIN parts p ON p.id=n.part_id WHERE order_id=? ORDER BY p.name", o["id"])],
@@ -208,12 +218,13 @@ async def state():
                FROM batches b JOIN parts p ON p.id=b.part_id WHERE b.order_id IS NULL AND b.state IN ('sending','active','failed') ORDER BY b.id""")],
         "bambuddy": {"set": bool(db.get("bb_url")), "url": db.get("bb_url"), "ok": worker.STATUS["bb_ok"], "error": worker.STATUS["bb_error"]},
         "shops": db.rows("SELECT id, name, enabled, last_ok, last_error FROM shops ORDER BY id"),
+        "filaman": {"set": filaman.connected(), "url": db.get("fm_url"), "ok": filaman.STATUS["ok"], "error": filaman.STATUS["error"]},
         "carriers": [c["name"] for c in db.get("carriers")],
         "auto_send": db.get("auto_send"),
         "to_count": [{**{k: v for k, v in c.items() if k != "spec"}, **_on(c["spec"])} for c in engine.to_count()],
         "ask_at_send": db.get("ask_at_send"),
         "stats": engine.stats(),
-        "unset": db.val("SELECT COUNT(*) FROM products WHERE mode IS NULL AND removed=0 AND digital=0"),
+        "unset": db.val("SELECT COUNT(*) FROM products WHERE mode IS NULL AND removed=0 AND digital=0 AND own_files=0"),
     }
 
 
@@ -296,6 +307,14 @@ async def order_parts(order_id: int):
 async def send(order_id: int, body: Choices | None = None):
     choices = body.clean() if body else []
     o = _order(order_id, "todo")
+    if "file" in engine.blockers(o):
+        raise HTTPException(409, "Its print file isn't sliced yet.")
+    # A part of the usual kind can't be saved without a printer. A one-off file can lack one.
+    chosen = {c["part_id"] for c in choices}
+    for part_id in engine.wanted(order_id):
+        p = _part(part_id)
+        if p["one_off"] and part_id not in chosen and not p["target_model"] and not p["printer_id"]:
+            raise HTTPException(409, "Use “Choose printer and filament”: Bambuddy doesn't know which printer this file was sliced for.")
     db.run("UPDATE orders SET approved=1 WHERE id=?", order_id)
     if not engine.release(order_id, choices):
         left = engine.blockers({**o, "approved": 1})
@@ -317,6 +336,38 @@ async def skip_item(item_id: int, body: Skip):
     db.run("UPDATE items SET skip=? WHERE id=?", int(body.skip), item_id)
     engine.release(item["order_id"])
     worker.kick()
+    return {"ok": True}
+
+
+def _design_item(item_id: int) -> dict:
+    item = db.one("SELECT i.* FROM items i JOIN designs d ON d.order_id=i.order_id AND d.line_id=i.line_id WHERE i.id=?", item_id)
+    if not item:
+        raise HTTPException(404, "This item has no print file of its own.")
+    _order(item["order_id"], "todo")
+    return item
+
+
+class DesignFile(BaseModel):
+    file_id: int
+
+
+@app.post("/api/items/{item_id}/file", dependencies=[Auth])
+async def choose_design_file(item_id: int, body: DesignFile):
+    """For a file that was sliced elsewhere, so nothing links it to the order."""
+    item = _design_item(item_id)
+    async with Bambuddy() as bb:
+        await designs.attach(bb, item["order_id"], item["line_id"], body.file_id, picked=True)
+    return {"ok": True}
+
+
+@app.post("/api/items/{item_id}/file/retry", dependencies=[Auth])
+async def retry_design_file(item_id: int):
+    item = _design_item(item_id)
+    db.run("UPDATE designs SET next_try=0 WHERE order_id=? AND line_id=?", item["order_id"], item["line_id"])
+    await designs.sync()
+    d = db.one("SELECT state, error FROM designs WHERE order_id=? AND line_id=?", item["order_id"], item["line_id"])
+    if d["state"] == "fetch" and d["error"]:
+        raise HTTPException(502, d["error"])
     return {"ok": True}
 
 
@@ -394,8 +445,8 @@ class Ship(BaseModel):
 async def ship(order_id: int, body: Ship):
     _order(order_id, "pack")
     # Finishes even if the browser goes away halfway through.
-    await asyncio.shield(asyncio.create_task(worker.ship(order_id, body.carrier.strip(), "".join(body.tracking.split()), body.notify)))
-    return {"ok": True}
+    warnings = await asyncio.shield(asyncio.create_task(worker.ship(order_id, body.carrier.strip(), "".join(body.tracking.split()), body.notify)))
+    return {"ok": True, "warnings": warnings}
 
 
 class Archive(BaseModel):
@@ -477,7 +528,7 @@ def _part_view(p: dict, short_by_part: dict[int, int] | None = None) -> dict:
 @app.get("/api/products", dependencies=[Auth])
 async def products(q: str = "", show: str = "all", offset: int = 0):
     where = {
-        "all": "p.removed=0", "unset": "p.removed=0 AND p.mode IS NULL AND p.digital=0", "removed": "p.removed=1",
+        "all": "p.removed=0", "unset": "p.removed=0 AND p.mode IS NULL AND p.digital=0 AND p.own_files=0", "removed": "p.removed=1",
     }.get(show, "p.removed=0")
     like = f"%{q.strip()}%"
     found = db.rows(
@@ -547,7 +598,7 @@ async def parts():
     for by_part in engine.shortages().values():
         for pid, n in by_part.items():
             missing[pid] = missing.get(pid, 0) + n
-    return [_part_view(p, missing) for p in db.rows("SELECT * FROM parts ORDER BY archived, name COLLATE NOCASE")]
+    return [_part_view(p, missing) for p in db.rows("SELECT * FROM parts WHERE one_off=0 ORDER BY archived, name COLLATE NOCASE")]
 
 
 class PartBody(Target):
@@ -696,29 +747,19 @@ async def bb_thumb(file_id: int, plate: int):
 @app.get("/api/bambuddy/printers", dependencies=[Auth])
 async def bb_printers():
     async with Bambuddy() as bb:
-        found = [{"id": p["id"], "name": p["name"], "model": p.get("model")} for p in await bb.json("GET", "/printers/") if p.get("is_active")]
-
-        async def loaded(p: dict) -> None:
-            try:
-                status = await bb.json("GET", f"/printers/{p['id']}/status")
-            except BambuddyError:
-                status = {}
-            p["connected"], p["spools"] = bool(status.get("connected")), spools(status)
-
-        await asyncio.gather(*map(loaded, found))
-    return found
+        return await filaman.printers_with_spools(bb)
 
 
 # ---- settings ---------------------------------------------------------------
 
-PLAIN = ("auto_send", "manual_start", "ask_at_send", "handling_days", "poll_minutes", "public_url", "notify_todo", "notify_new", "notify_pack", "notify_down", "badge",
+PLAIN = ("auto_send", "manual_start", "ask_at_send", "handling_days", "poll_minutes", "public_url", "notify_todo", "notify_new", "notify_pack", "notify_down", "notify_filament", "badge",
          "biz_name", "biz_line", "carriers", "bb_url", "frame_urls")
 
 
 @app.get("/api/settings", dependencies=[Auth])
 async def settings():
     return {k: db.get(k) for k in PLAIN} | {
-        "bb_key_set": bool(db.get("bb_key")),
+        "bb_key_set": bool(db.get("bb_key")), "fm_url": db.get("fm_url"), "fm_key_set": bool(db.get("fm_key")),
         "shops": [{**s, "load": woo.load(s["id"])} for s in db.rows(
             "SELECT id,name,url,enabled,import_statuses,done_status,tracking_plugin,last_ok,last_error FROM shops ORDER BY id")],
     }
@@ -740,6 +781,7 @@ class SettingsBody(BaseModel):
     notify_new: bool | None = None
     notify_pack: bool | None = None
     notify_down: bool | None = None
+    notify_filament: bool | None = None
     badge: bool | None = None
     biz_name: str | None = Field(None, max_length=120)
     biz_line: str | None = Field(None, max_length=300)
@@ -784,6 +826,66 @@ async def save_bambuddy(body: BambuddyBody):
     worker.STATUS.update(bb_ok=db.now(), bb_error=None)
     worker.kick()
     return {"files": len(files), "printers": len(printers)}
+
+
+class FilamanBody(BaseModel):
+    url: str = Field(max_length=300)
+    key: str = Field("", max_length=300)
+
+
+@app.put("/api/filaman", dependencies=[Auth])
+async def save_filaman(body: FilamanBody):
+    url = body.url.strip().rstrip("/").removesuffix("/api/v1")
+    if not url:
+        for k, v in (("fm_url", ""), ("fm_key", ""), ("fm_printers", {})):
+            db.put(k, v)
+        filaman.forget()
+        filaman.STATUS.update(ok=None, error=None)
+        return {"off": True}
+    if "://" not in url:
+        url = "http://" + url
+    if not _origin(url):
+        raise HTTPException(400, "That isn't a web address. Use something like http://192.168.1.20:8000")
+    if not body.key.strip() and (not db.get("fm_key") or _origin(url) != _origin(db.get("fm_url"))):
+        raise HTTPException(400, "Enter the API key too.")
+    async with filaman.Filaman(url, body.key.strip() or None) as fm:
+        data = await fm.read()
+    db.put("fm_url", url)
+    if body.key.strip():
+        db.put("fm_key", security.encrypt(body.key.strip()))
+    filaman.forget()
+    filaman.STATUS.update(ok=db.now(), error=None)
+    return {"spools": len(data["spools"]), "printers": len(data["printers"])}
+
+
+@app.get("/api/filaman/printers", dependencies=[Auth])
+async def filaman_printers():
+    """Which FilaMan printer is which in Bambuddy."""
+    data = await filaman.snapshot()
+    async with Bambuddy() as bb:
+        ours = [{"id": p["id"], "name": p["name"]} for p in await bb.json("GET", "/printers/") if p.get("is_active")]
+    if not data:
+        return {"ours": ours, "theirs": []}
+    mapping = filaman.match_printers(data["printers"], ours)
+    return {"ours": ours, "theirs": [{"id": p["printer_id"], "name": p["printer_name"], "is": mapping.get(p["printer_id"])} for p in data["printers"]]}
+
+
+class FilamanPrinters(BaseModel):
+    printers: dict[int, int | None]
+
+
+@app.put("/api/filaman/printers", dependencies=[Auth])
+async def save_filaman_printers(body: FilamanPrinters):
+    db.put("fm_printers", {str(k): v for k, v in body.printers.items()})
+    return {"ok": True}
+
+
+@app.get("/api/filament", dependencies=[Auth])
+async def filament(fresh: bool = False):
+    if fresh:
+        filaman.forget()
+    async with Bambuddy() as bb:
+        return await filaman.overview(bb)
 
 
 @app.post("/api/notify-test", dependencies=[Auth])

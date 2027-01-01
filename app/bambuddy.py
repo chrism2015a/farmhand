@@ -11,13 +11,13 @@ def spools(status: dict) -> list[dict]:
     """The filaments in a printer's AMS units and on its external holders."""
     found = []
 
-    def add(tray: dict, where: str) -> None:
+    def add(tray: dict, where: str, slot_no: int) -> None:
         if not tray.get("tray_type"):
             return  # empty, or a spool the printer knows nothing about
         color = (tray.get("tray_color") or "").lstrip("#")
         remain = tray.get("remain") or 0
         found.append({
-            "where": where, "type": tray["tray_type"], "brand": tray.get("tray_sub_brands") or "",
+            "where": where, "slot_no": slot_no, "type": tray["tray_type"], "brand": tray.get("tray_sub_brands") or "",
             "color": f"#{color}" if len(color) in (6, 8) else "#808080", "tray_info_idx": tray.get("tray_info_idx") or "",
             "remain": remain if 0 < remain <= 100 else None,
         })
@@ -27,10 +27,10 @@ def spools(status: dict) -> list[dict]:
         single = unit.get("is_ams_ht") or uid >= 128
         name = f"AMS HT {chr(65 + uid - 128)}" if 128 <= uid < 154 else f"AMS {chr(65 + uid)}" if 0 <= uid < 26 else "AMS"
         for tray in unit.get("tray") or []:
-            add(tray, name if single else f"{name}, slot {int(tray.get('id') or 0) + 1}")
+            add(tray, name if single else f"{name}, slot {int(tray.get('id') or 0) + 1}", uid * 4 + int(tray.get("id") or 0))
     outside = status.get("vt_tray") or []
     for i, tray in enumerate(outside):
-        add(tray, "External spool" if len(outside) == 1 else f"External spool {i + 1}")
+        add(tray, "External spool" if len(outside) == 1 else f"External spool {i + 1}", 1000 + (1 if tray.get("id") == 255 and len(outside) > 1 else i))
     return found
 
 
