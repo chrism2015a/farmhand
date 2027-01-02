@@ -61,6 +61,10 @@ Optional. Create a key in FilaMan under Settings, API Keys, and enter it with Fi
 
 Farmhand never writes to FilaMan. FilaMan's own Bambuddy plugin takes off what each print used, so that plugin has to be set up for the weights to be right. Tested with FilaMan System as of 1 January 2027.
 
+### Stock in the shop that follows your filament
+
+With the Filament Stock plugin (1.1 or newer) in the shop, Farmhand tells it how many pieces of each order line exist, within about half a minute of a plate finishing or of taking them off the shelf. The plugin then stops holding filament back for them. There is nothing to switch on: Farmhand looks for the plugin every hour, or at once when you press "Save and test" on the shop. The shop's API key has to be Read/Write, as it already is.
+
 ## Behind Nginx Proxy Manager, and in Bambuddy's sidebar
 
 Point a proxy host at port 8095 and use HTTPS. Then add that address in Bambuddy under Settings, Sidebar Links, and as "Address of Farmhand" in Farmhand's Settings.

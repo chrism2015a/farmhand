@@ -40,6 +40,7 @@ async def lifespan(_: FastAPI):
     tasks = [] if os.environ.get("FARMHAND_NO_WORKER") else [
         asyncio.create_task(worker.shops_loop()), asyncio.create_task(worker.bambuddy_loop()),
         asyncio.create_task(worker.files_loop()),
+        asyncio.create_task(worker.printed_loop()),
     ]
     yield
     for t in tasks:
@@ -761,7 +762,7 @@ async def settings():
     return {k: db.get(k) for k in PLAIN} | {
         "bb_key_set": bool(db.get("bb_key")), "fm_url": db.get("fm_url"), "fm_key_set": bool(db.get("fm_key")),
         "shops": [{**s, "load": woo.load(s["id"])} for s in db.rows(
-            "SELECT id,name,url,enabled,import_statuses,done_status,tracking_plugin,last_ok,last_error FROM shops ORDER BY id")],
+            "SELECT id,name,url,enabled,import_statuses,done_status,tracking_plugin,filament_stock,last_ok,last_error FROM shops ORDER BY id")],
     }
 
 
@@ -905,12 +906,12 @@ class ShopBody(BaseModel):
     done_status: str = Field("completed", min_length=1, max_length=40)
 
 
-async def _check_shop(body: ShopBody, url: str, ck: str, cs: str) -> tuple[str, str | None]:
+async def _check_shop(body: ShopBody, url: str, ck: str, cs: str) -> tuple[str, str | None, bool]:
     probe = Woo({"url": url, "ck": ck, "cs": cs, "auth_mode": "basic"})
     async with probe as woo:
         await woo.json("GET", "wc/v3/orders", {"per_page": 1})
-        plugin = await woo.tracking_plugin()
-        return woo.mode, plugin
+        plugin, filament = await woo.plugins()
+        return woo.mode, plugin, filament
 
 
 def _statuses(body: ShopBody) -> str:
@@ -927,10 +928,10 @@ async def add_shop(body: ShopBody):
     url, ck, cs = clean_url(body.url), security.encrypt(body.ck.strip()), security.encrypt(body.cs.strip())
     if db.val("SELECT 1 FROM shops WHERE url=?", url):
         raise HTTPException(409, "That shop is already connected.")
-    mode, plugin = await _check_shop(body, url, ck, cs)
+    mode, plugin, filament = await _check_shop(body, url, ck, cs)
     sid = db.run(
-        "INSERT INTO shops(name,url,ck,cs,auth_mode,enabled,import_statuses,done_status,tracking_plugin) VALUES(?,?,?,?,?,?,?,?,?)",
-        body.name.strip(), url, ck, cs, mode, int(body.enabled), _statuses(body), body.done_status.strip().removeprefix("wc-"), plugin,
+        "INSERT INTO shops(name,url,ck,cs,auth_mode,enabled,import_statuses,done_status,tracking_plugin,filament_stock) VALUES(?,?,?,?,?,?,?,?,?,?)",
+        body.name.strip(), url, ck, cs, mode, int(body.enabled), _statuses(body), body.done_status.strip().removeprefix("wc-"), plugin, int(filament),
     ).lastrowid
     _background(worker.sync_shop(sid))
     return {"id": sid}
@@ -946,11 +947,11 @@ async def edit_shop(shop_id: int, body: ShopBody):
         raise HTTPException(400, "Enter the API key and secret again when you change the address.")
     ck = security.encrypt(body.ck.strip()) if body.ck else s["ck"]
     cs = security.encrypt(body.cs.strip()) if body.cs else s["cs"]
-    mode, plugin = await _check_shop(body, url, ck, cs) if body.enabled else (s["auth_mode"], s["tracking_plugin"])
+    mode, plugin, filament = await _check_shop(body, url, ck, cs) if body.enabled else (s["auth_mode"], s["tracking_plugin"], s["filament_stock"])
     db.run(
-        """UPDATE shops SET name=?,url=?,ck=?,cs=?,auth_mode=?,enabled=?,import_statuses=?,done_status=?,tracking_plugin=?,
+        """UPDATE shops SET name=?,url=?,ck=?,cs=?,auth_mode=?,enabled=?,import_statuses=?,done_status=?,tracking_plugin=?,filament_stock=?,
            swept_at=NULL WHERE id=?""",
-        body.name.strip(), url, ck, cs, mode, int(body.enabled), _statuses(body), body.done_status.strip().removeprefix("wc-"), plugin, shop_id,
+        body.name.strip(), url, ck, cs, mode, int(body.enabled), _statuses(body), body.done_status.strip().removeprefix("wc-"), plugin, int(filament), shop_id,
     )
     _background(worker.sync_shop(shop_id))
     return {"id": shop_id}

@@ -346,6 +346,8 @@ class FakeShop:
         self.calls, self.fail_after = [], None
 
     def __call__(self, req):
+        if "/wc/v3/" not in req.url.path:
+            return httpx.Response(200, json={"namespaces": ["wc/v3"]})
         path, q = req.url.path.split("/wc/v3/")[1], req.url.params
         self.calls.append(path + ("?page=" + q["page"] if "page" in q else ""))
         if self.fail_after is not None and len(self.calls) > self.fail_after:

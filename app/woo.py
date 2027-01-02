@@ -14,6 +14,7 @@ import httpx
 from . import db, security
 
 TRACKING_NAMESPACES = ("wc-shipment-tracking/v3", "wc-ast/v3")
+FILAMENT_STOCK = "wc-filament-stock/v1"
 
 
 # (when, seconds) of the last requests per shop, to show what we ask of it.
@@ -166,7 +167,8 @@ class Woo:
                     lines[int(ref)] = lines.get(int(ref), 0) + abs(int(li.get("quantity") or 0))
         return lines
 
-    async def tracking_plugin(self) -> str | None:
+    async def plugins(self) -> tuple[str | None, bool]:
+        """The shop's shipment tracking plugin, and whether it has Filament Stock."""
         data = await self.json("GET", "", {"_fields": "namespaces"})
         spaces = data.get("namespaces") or []
-        return next((n for n in TRACKING_NAMESPACES if n in spaces), None)
+        return next((n for n in TRACKING_NAMESPACES if n in spaces), None), FILAMENT_STOCK in spaces

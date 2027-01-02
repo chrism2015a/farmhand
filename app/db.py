@@ -71,6 +71,9 @@ CREATE INDEX IF NOT EXISTS ix_batches_state ON batches(state);
 CREATE TABLE IF NOT EXISTS plate_log (
   id INTEGER PRIMARY KEY, part_id INTEGER NOT NULL REFERENCES parts(id) ON DELETE CASCADE, at TEXT NOT NULL,
   good INTEGER NOT NULL, failed INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS printed (
+  order_id INTEGER NOT NULL REFERENCES orders(id) ON DELETE CASCADE, line_id INTEGER NOT NULL,
+  told INTEGER NOT NULL, PRIMARY KEY (order_id, line_id));
 CREATE TABLE IF NOT EXISTS events (
   id INTEGER PRIMARY KEY, order_id INTEGER NOT NULL REFERENCES orders(id) ON DELETE CASCADE, at TEXT NOT NULL, text TEXT NOT NULL);
 """
@@ -79,7 +82,7 @@ CREATE TABLE IF NOT EXISTS events (
 ADDED = {
     "needs": {"own": "INTEGER NOT NULL DEFAULT 0", "choice": "TEXT"},
     "parts": {"printer_name": "TEXT", "one_off": "INTEGER NOT NULL DEFAULT 0"},
-    "shops": {"product_run": "TEXT"},
+    "shops": {"product_run": "TEXT", "filament_stock": "INTEGER NOT NULL DEFAULT 0"},
     "products": {"stamp": "TEXT", "seen_run": "TEXT", "own_files": "INTEGER NOT NULL DEFAULT 0"},
     "orders": {"pickup": "INTEGER NOT NULL DEFAULT 0"},
     "batches": {"last_failed": "INTEGER NOT NULL DEFAULT 0", "reprint": "INTEGER NOT NULL DEFAULT 0",

@@ -295,6 +295,42 @@ def wanted(order_id: int) -> dict[int, int]:
     return need
 
 
+def printed_lines(order_id: int) -> dict[int, int]:
+    """{line_id: how many of it exist}, for the lines of an order that are printed.
+
+    Pieces are shared out over the lines from the top. A product of several parts
+    counts once all of them are there."""
+    left = {n["part_id"]: n["allocated"] for n in db.rows("SELECT part_id, allocated FROM needs WHERE order_id=?", order_id)}
+    out: dict[int, int] = {}
+    for i in items_of(order_id):
+        if i["skip"] or i["digital"] or not i["qty"]:
+            continue
+        if i["file_state"]:
+            parts = {i["file_part"]: 1} if i["file_part"] else {}
+        elif i["mode"] == "print":
+            parts = {p["part_id"]: p["qty"] for p in db.rows("SELECT part_id, qty FROM product_parts WHERE product_id=? AND qty>0", i["product_id"])}
+        else:
+            parts = {}
+        if not parts:
+            continue
+        done = min(i["qty"], *(left.get(p, 0) // qty for p, qty in parts.items()))
+        for p, qty in parts.items():
+            left[p] = left.get(p, 0) - done * qty
+        out[i["line_id"]] = done
+    return out
+
+
+def untold(shop_id: int) -> dict[int, dict[int, int]]:
+    """{order_id: {line_id: printed}} that the shop doesn't know yet."""
+    out: dict[int, dict[int, int]] = {}
+    for o in db.rows("SELECT id FROM orders WHERE shop_id=? AND state IN ('production','pack') ORDER BY id", shop_id):
+        told = {r["line_id"]: r["told"] for r in db.rows("SELECT line_id, told FROM printed WHERE order_id=?", o["id"])}
+        news = {line: n for line, n in printed_lines(o["id"]).items() if n != told.get(line, 0)}
+        if news:
+            out[o["id"]] = news
+    return out
+
+
 def set_needs(order_id: int) -> None:
     need = wanted(order_id)
     held = {n["part_id"]: n for n in db.rows("SELECT * FROM needs WHERE order_id=?", order_id)}

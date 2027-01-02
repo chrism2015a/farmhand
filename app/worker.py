@@ -9,7 +9,7 @@ from datetime import datetime, timedelta, timezone
 
 from . import db, designs, engine, filaman
 from .bambuddy import Bambuddy, BambuddyError
-from .woo import Woo, WooError
+from .woo import FILAMENT_STOCK, Woo, WooError
 
 log = logging.getLogger("farmhand")
 
@@ -203,6 +203,11 @@ async def sync_shop(shop_id: int, sweep: bool = False, full: bool = False) -> No
                             o = {"id": mine["woo_id"], "status": "trash", "line_items": []}
                         await _take_order(woo, shop, o)
                     db.run("UPDATE shops SET swept_at=? WHERE id=?", db.now(), shop_id)
+                    # Plugins come and go without anyone telling Farmhand.
+                    try:
+                        db.run("UPDATE shops SET filament_stock=? WHERE id=?", int((await woo.plugins())[1]), shop_id)
+                    except WooError:
+                        pass  # some security plugins hide this list; orders matter more
                 db.run("UPDATE shops SET cursor=? WHERE id=?", _cursor(clock), shop_id)
             stale = not shop["products_at"] or _age(shop["products_at"]) > timedelta(hours=24)
             if full or stale or time.time() - _products_checked.get(shop_id, 0) > 1800:
@@ -461,6 +466,50 @@ async def shops_loop() -> None:
                 due[s["id"]] = time.time() + 60 * wait_minutes(s["id"])
                 kick()
         await asyncio.sleep(5)
+
+
+async def tell_printed(shop_id: int) -> None:
+    """Tell the shop's Filament Stock plugin which pieces exist. It holds back
+    filament for open orders, and FilaMan has already taken off what is printed."""
+    shop = db.one("SELECT * FROM shops WHERE id=? AND enabled=1 AND filament_stock=1", shop_id)
+    news = engine.untold(shop_id) if shop else {}
+    if not news:
+        return
+    async with Woo(shop, gentle=True) as woo:
+        for order_id, lines in news.items():
+            woo_id = db.val("SELECT woo_id FROM orders WHERE id=?", order_id)
+            try:
+                await woo.json("PUT", f"{FILAMENT_STOCK}/orders/{woo_id}/printed", body={"lines": {str(k): v for k, v in lines.items()}})
+            except WooError as e:
+                if e.status == 404:  # the plugin is gone; the next sweep looks again
+                    db.run("UPDATE shops SET filament_stock=0 WHERE id=?", shop_id)
+                    return
+                if e.status not in (400, 410):  # 410: the order is gone, which the next sweep finds out
+                    raise
+            # The order can have been removed here while the shop was answering.
+            with db.tx():
+                if db.val("SELECT 1 FROM orders WHERE id=?", order_id):
+                    for line, n in lines.items():
+                        db.run("INSERT INTO printed(order_id,line_id,told) VALUES(?,?,?) "
+                               "ON CONFLICT(order_id,line_id) DO UPDATE SET told=excluded.told", order_id, line, n)
+
+
+async def printed_loop() -> None:
+    """Apart from the order sync, so a shop that fails here can't hold up orders."""
+    rest: dict[int, float] = {}
+    while True:
+        for s in db.rows("SELECT id FROM shops WHERE enabled=1 AND filament_stock=1"):
+            if rest.get(s["id"], 0) > time.time():
+                continue
+            try:
+                await tell_printed(s["id"])
+            except WooError as e:
+                log.warning("shop %s wasn't told what is printed: %s", s["id"], e)
+                rest[s["id"]] = time.time() + 300
+            except Exception:
+                log.exception("telling shop %s what is printed failed", s["id"])
+                rest[s["id"]] = time.time() + 300
+        await asyncio.sleep(20)
 
 
 async def files_loop() -> None:
